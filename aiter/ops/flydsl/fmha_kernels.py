@@ -81,6 +81,10 @@ __all__ = [
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
 _GFX1201_LDS_CAPACITY_BYTES = 65536
+# The gfx11 kernels mask causal / tail keys at -1e30 in raw score units and
+# apply softmax_scale afterwards; exp2 of their scaled, max-shifted score must
+# be 0, which needs 1e30 * scale * log2(e) >= 128. 1e-28 gives 144.
+_MIN_SOFTMAX_SCALE = 1e-28
 _GFX1201_KERNEL_INT32_MAX = (1 << 31) - 1
 _GFX1201_BUFFER_MAX_BYTES = 1 << 32
 
@@ -587,14 +591,20 @@ def _flydsl_flash_attn_func_gfx11(
 
             q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
             strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
-            for t, seq, (tok, _) in zip(
-                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), strides
+            # Per-batch buffer descriptors address with 32-bit byte offsets. The
+            # kernel reads and writes whole query / key blocks and relies on the
+            # descriptor bound to drop the rows past seq_q / seq_kv, so the
+            # padded rows must stay below 2 GiB as well: a padded row's own
+            # offset (row x token stride) must not wrap onto a valid row.
+            blocks = (16 * num_waves, block_n, block_n)
+            for t, seq, block, (tok, _) in zip(
+                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
             ):
-                # Per-batch buffer descriptors address with 32-bit byte offsets.
-                rows = (seq - 1) * tok + t.shape[2] * head_dim
+                rows = (-(-seq // block) * block - 1) * tok + t.shape[2] * head_dim
                 if rows * t.element_size() >= 2**31:
                     raise ValueError(
-                        "one batch slice of q/k/v must be smaller than 2 GiB"
+                        "one batch slice of q/k/v, padded to the kernel's query / "
+                        "key block, must be smaller than 2 GiB"
                     )
             # The kernel writes O as plain BSHD: allocate it that way (empty_like
             # would keep the strides of a dense permuted q, e.g. a seq-first
@@ -695,8 +705,10 @@ def _gfx11_varlen_supported(
             return False
     if cu_seqlens_q.numel() != cu_seqlens_k.numel():
         return False
+    # Below the floor masked causal / tail keys would leak probability.
     if softmax_scale is not None and (
-        torch.is_tensor(softmax_scale) or not (0 < float(softmax_scale) < float("inf"))
+        torch.is_tensor(softmax_scale)
+        or not (_MIN_SOFTMAX_SCALE <= float(softmax_scale) < float("inf"))
     ):
         return False
     if dropout_p != 0.0 or any(w >= 0 for w in window_size[:2]):
@@ -836,8 +848,8 @@ def flydsl_flash_attn_func(
         daz: enable denormals-are-zero on the gfx1201 kernel.
         stream: optional launch stream. The caller owns normal PyTorch stream
             dependencies between producers and consumers.
-        softmax_scale: optional positive finite QK scale. Defaults to
-            ``1 / sqrt(head_dim)``.
+        softmax_scale: optional positive finite QK scale, at least 1e-28 on
+            gfx11. Defaults to ``1 / sqrt(head_dim)``.
         q_descale, k_descale, v_descale: one-element float32 device tensors
             required for FP8 input (gfx1201 only; gfx11 takes BF16/F16).
         out: optional output tensor. It must not alias an input. FP8 input
@@ -934,6 +946,13 @@ def flydsl_flash_attn_func(
         softmax_scale = float(softmax_scale)
         if not math.isfinite(softmax_scale) or softmax_scale <= 0:
             raise ValueError("softmax_scale must be finite and positive")
+        if is_gfx11 and softmax_scale < _MIN_SOFTMAX_SCALE:
+            raise ValueError(
+                f"softmax_scale must be at least {_MIN_SOFTMAX_SCALE:g} on gfx11: "
+                "the kernel masks keys at -1e30 in raw score units and applies "
+                "the scale afterwards, so a smaller scale lets masked keys leak "
+                "probability"
+            )
 
     is_fp8 = q.dtype in _FP8_DTYPES
     if is_fp8 and is_gfx11:
@@ -1535,8 +1554,9 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     if max_seqlen < 1:
         return None
     if softmax_scale is not None:
+        # Below the floor masked tail keys would leak probability.
         if torch.is_tensor(softmax_scale) or not (
-            0 < float(softmax_scale) < float("inf")
+            _MIN_SOFTMAX_SCALE <= float(softmax_scale) < float("inf")
         ):
             return None
         softmax_scale = float(softmax_scale)
