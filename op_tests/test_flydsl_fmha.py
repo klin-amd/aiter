@@ -584,6 +584,56 @@ def test_flydsl_fmha_gfx11_softmax_scale():
 
 
 @_gfx11_only
+def test_flydsl_fmha_gfx11_softmax_scale_floor():
+    """Masked keys sit at -1e30 in raw score units and the scale is applied
+    afterwards: at the smallest accepted scale a masked tail block still gets
+    no probability (one real key: output 1, LSE 0; 33 equal keys: output 1),
+    and a smaller scale is rejected."""
+    floor = flydsl_fmha_kernels._MIN_SOFTMAX_SCALE
+    q = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.ones(1, 1, 1, 64, dtype=torch.bfloat16, device="cuda")
+    for scale in (1e-3, floor):
+        out, lse = flydsl_flash_attn_func(q, q, v, softmax_scale=scale, return_lse=True)
+        assert torch.equal(out, v), f"scale {scale}: {out.flatten()[:4].tolist()}"
+        assert torch.equal(
+            lse, torch.zeros_like(lse)
+        ), f"scale {scale}: lse {lse.item()}"
+    q33 = torch.zeros(1, 33, 1, 64, dtype=torch.bfloat16, device="cuda")
+    v33 = torch.ones(1, 33, 1, 64, dtype=torch.bfloat16, device="cuda")
+    out = flydsl_flash_attn_func(q33, q33, v33, softmax_scale=floor)
+    assert torch.allclose(out, v33, rtol=0, atol=1e-2), out.flatten()[:4].tolist()
+    with pytest.raises(ValueError, match="softmax_scale must be at least"):
+        flydsl_flash_attn_func(q, q, v, softmax_scale=floor / 100)
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_padded_slice_bound():
+    """The kernel drops the rows it pads past seq_q through the descriptor
+    bound, which only works while their offsets cannot wrap at 2**32 bytes: a
+    256-row query block pads seq_q 2 to 256, so with a 32 MiB token stride
+    padded row 128 would land on row 0. Such a slice is rejected; the largest
+    accepted one (padded slice under 2 GiB) computes row 0 exactly (causal:
+    key 0 only, i.e. v[0, 0, 0]) and row 1 against fp32."""
+    dim = 256
+    g = torch.Generator(device="cuda").manual_seed(0)
+    k = torch.randn(1, 2, 1, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, 2, 1, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    q = torch.empty(1, 2, 65536, dim, dtype=torch.bfloat16, device="cuda")  # 64 MiB
+    with pytest.raises(ValueError, match="padded"):
+        flydsl_flash_attn_func(q, k, v, causal=True)
+    heads = 8192  # 256 padded rows x 4 MiB = 1 GiB
+    q = torch.randn(1, 2, heads, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    out = flydsl_flash_attn_func(q, k, v, causal=True)
+    assert torch.equal(out[0, 0], v[0, 0, 0].expand(heads, dim))
+    s = (q[0, 1].float() @ k[0, :, 0].float().t()) / math.sqrt(dim)
+    ref1 = torch.softmax(s, dim=-1) @ v[0, :, 0].float()
+    err = checkAllclose(
+        ref1, out[0, 1].float(), rtol=1e-2, atol=1e-2, tol_err_ratio=0, msg="row 1"
+    )
+    assert err == 0
+
+
+@_gfx11_only
 def test_flydsl_fmha_gfx11_large_batch_offset():
     """Batch offsets past 2**32 bytes: each slice gets a 64-bit base address."""
     batch, seq, heads, dim = 600, 1024, 32, 128  # 4.8 GiB per tensor
@@ -967,6 +1017,35 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
 
 
 @_gfx11_only
+@pytest.mark.parametrize("causal", [False, True])
+def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
+    """The varlen kernel masks causal / tail keys at -1e30 in raw score units
+    and applies the scale afterwards: at the smallest accepted scale they still
+    get no probability (q = k = 0 and one constant v per sequence: every row is
+    its sequence's constant), and a smaller scale is not taken."""
+    fwd = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd
+    floor = flydsl_fmha_kernels._MIN_SOFTMAX_SCALE
+    lens = [5, 33, 100]
+    q = torch.zeros(sum(lens), 1, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.cat(
+        [
+            torch.full((n, 1, 64), 1.0 + i, dtype=torch.bfloat16, device="cuda")
+            for i, n in enumerate(lens)
+        ]
+    )
+    cu = _cu_seqlens(lens)
+    for scale in (1e-3, floor):
+        out = fwd(q, q, v, cu, cu.clone(), 100, 100, softmax_scale=scale, causal=causal)
+        assert out is not None
+        err = (out.float() - v.float()).abs().max().item()
+        assert err <= 1e-2, f"scale {scale}: max abs err {err}"
+    assert (
+        fwd(q, q, v, cu, cu.clone(), 100, 100, softmax_scale=floor / 100, causal=causal)
+        is None
+    )
+
+
+@_gfx11_only
 def test_flydsl_fmha_gfx11_varlen_falls_through():
     """Calls the kernel has no code for return None, so the caller goes on to CK."""
     fwd = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd
@@ -1193,6 +1272,9 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_falls_through():
     _, qkv, cos, sin = _rope_inputs(lens, 4, 64, torch.bfloat16, torch.bfloat16, "s_w")
     cu = _cu_seqlens(lens)
     assert fwd(qkv, 4, cos, sin, cu, 128) is not None
+    floor = flydsl_fmha_kernels._MIN_SOFTMAX_SCALE
+    assert fwd(qkv, 4, cos, sin, cu, 128, softmax_scale=floor) is not None
+    assert fwd(qkv, 4, cos, sin, cu, 128, softmax_scale=floor / 100) is None
     assert fwd(qkv, 4, cos, sin, cu.to(torch.int64), 128) is None
     assert (
         fwd(qkv, 4, cos[:, :16].contiguous(), sin[:, :16].contiguous(), cu, 128) is None
