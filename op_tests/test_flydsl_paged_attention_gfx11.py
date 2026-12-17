@@ -7,8 +7,15 @@ keys through the block table, over prefills, chunks over a longer prefix, mixed
 prefill + decode batches, speculative decode and pure decode batches (the
 decode rows take the segmented path and the FlyDSL merge)."""
 
+import argparse
+
+import pandas as pd
 import pytest
 import torch
+
+import aiter
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
     from aiter.ops.flydsl import paged_attention_gfx11 as pa
@@ -99,7 +106,7 @@ def _check(seq_lens, H, HKV, D, page, dtype, layout="dense", descale=None):
     """descale: None or (k, v) floats passed as the fp32 descale tensors; the
     softmax scale is multiplied by k's, the output by v's."""
     q, k_cache, v_cache, cu, sk, bt = _make(seq_lens, H, HKV, D, page, dtype, layout)
-    out = torch.zeros_like(q)
+    out = torch.full_like(q, float("nan"))
     scale = D**-0.5
     kd = vd = None
     if descale is not None:
@@ -354,3 +361,106 @@ def test_flydsl_paged_attention_gfx11_gate():
         )
     k20 = torch.randn(k_cache.shape[0], 20, 2, 128, device="cuda", dtype=torch.bfloat16)
     assert not ok(k=k20, v=k20)
+
+
+@pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(170, 170)],
+        [(1, 1387)],
+        [(576, 576)],
+        [(263, 2567)],
+        [(2304, 2304)],
+        [(1, 1913)] * 12,
+        [(1, 1711)] * 4,
+        [(1, 1199)] * 6,
+        [(1, 1517)] * 5 + [(672, 2360)],
+        [(1, 1517)] * 6 + [(1023, 2049)],
+        [(1, 1520)] * 7 + [(1024, 2304)],
+        [(1, 1788)] * 9 + [(448, 1162)],
+        [(1, 1736)] * 10 + [(448, 1162)],
+        [(170, 170), (1, 1537), (3, 2457), (345, 1741)],
+        [(4, 577), (5, 1153)],
+    ],
+)
+def test_flydsl_paged_attention_gfx1201(seq_lens):
+    assert pa is not None
+    _check(seq_lens, 8, 2, 256, 576, torch.bfloat16, "interleaved", (1.0, 1.0))
+
+
+@pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
+@pytest.mark.parametrize(
+    "heads,kv_heads,dim,page,dtype,expected",
+    [
+        (8, 2, 256, 576, torch.bfloat16, True),
+        (8, 2, 256, 576, torch.float16, False),
+        (8, 2, 128, 576, torch.bfloat16, False),
+        (8, 2, 256, 16, torch.bfloat16, False),
+        (8, 4, 256, 576, torch.bfloat16, False),
+        (16, 2, 256, 576, torch.bfloat16, False),
+    ],
+)
+def test_flydsl_paged_attention_gfx1201_gate(
+    heads, kv_heads, dim, page, dtype, expected
+):
+    assert pa is not None
+    q, k, v, cu, sk, bt = _make(
+        [(1, 577)], heads, kv_heads, dim, page, dtype, "interleaved"
+    )
+    reason = pa.gfx1201_paged_unsupported_reason(
+        q, k, v, torch.empty_like(q), cu, sk, bt
+    )
+    assert (reason is None) == expected, reason
+
+
+@benchmark()
+def run_gfx1201_paged_optest(batch, query_len, kv_len):
+    lens = [(1, kv_len)] * (batch - 1) + [(query_len, kv_len)]
+    q, k, v, cu, sk, bt = _make(lens, 8, 2, 256, 576, torch.bfloat16, "interleaved")
+    out = torch.full_like(q, float("nan"))
+    scale = 256**-0.5
+    ref = _ref_paged(q, k, v, cu, sk, bt, scale)
+
+    def run():
+        return pa.flydsl_unified_attention(
+            q, k, v, out, cu, query_len, sk, kv_len, scale, True,
+            (-1, -1), bt, 0, None, None, None,
+        )
+
+    pairs = sum(n * kv - n * (n - 1) // 2 for n, kv in lens)
+    flops = 4 * 8 * 256 * pairs
+    nbytes = q.nbytes + out.nbytes + 2 * batch * kv_len * 2 * 256 * k.element_size()
+    ret = {}
+    for name, fn in {"FlyDSL": run}.items():
+        result, us = run_perftest(fn)
+        assert result is out
+        err = checkAllclose(ref, result.float(), rtol=1e-2, atol=1.5e-2, msg=name)
+        torch.testing.assert_close(result.float(), ref, rtol=1e-2, atol=1.5e-2)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def main():
+    if get_gfx_runtime() != "gfx1201":
+        aiter.logger.warning("This paged attention sweep requires gfx1201")
+        return
+    parser = argparse.ArgumentParser(description="gfx1201 BF16 paged attention")
+    parser.add_argument("-b", "--batch", type=int, nargs="+", default=[1, 4, 8, 12])
+    args = parser.parse_args()
+    rows = [
+        run_gfx1201_paged_optest(batch, query_len, 2304)
+        for batch in args.batch
+        for query_len in (1, 672, 1024)
+    ]
+    aiter.logger.info(
+        "gfx1201 paged attention (markdown):\n%s",
+        pd.DataFrame(rows).to_markdown(index=False),
+    )
+
+
+if __name__ == "__main__":
+    main()
