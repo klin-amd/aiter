@@ -32,7 +32,11 @@ import torch
 import torch.nn.functional as F
 
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_d192_gfx942
-from .kernels.flash_attn_func_gfx11 import build_flash_attn_func_module_gfx11
+from .kernels.flash_attn_func_gfx11 import (
+    LDS_LIMIT_BYTES,
+    build_flash_attn_func_module_gfx11,
+    lds_bytes,
+)
 from .kernels.flash_attn_varlen_func_gfx11 import (
     build_flash_attn_varlen_func_module_gfx11,
 )
@@ -725,7 +729,13 @@ def _gfx11_varlen_supported(
     ):
         return False
     return out is None or (
-        out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
+        out.shape == q.shape
+        and out.dtype == q.dtype
+        and out.device == q.device
+        and not _has_unsupported_internal_overlap(out)
+        and not any(
+            _storage_overlaps(out, t) for t in (q, k, v, cu_seqlens_q, cu_seqlens_k)
+        )
     )
 
 
@@ -1479,7 +1489,8 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     For ViT blocks such as the Qwen2.5-VL / Qwen3-VL vision attention: ``qkv`` is
     the qkv linear output, one row ``[q (H*D) | k (H*D) | v (H*D)]`` per packed
     token, as ``[total, 3*H*D]``, ``[total, 1, 3*H*D]`` or ``[total, 3, H, D]``
-    (inner dims contiguous, any row stride). Q and K are rotated with NeoX RoPE
+    (inner dims contiguous, 16-byte aligned rows at least H*D elements apart).
+    Q and K are rotated with NeoX RoPE
     over the whole head (``x[d] * cos[d] - x[d + D/2] * sin[d]``,
     ``x[d + D/2] * cos[d] + x[d] * sin[d]``) using ``cos`` / ``sin`` of shape
     ``[total, D/2]`` (bf16 or fp32, one row per token), then attend within each
@@ -1489,7 +1500,8 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
 
     Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
     supported here, so the caller falls back to the unfused path. gfx110x /
-    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``.
+    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``. The selected K/V tile must
+    fit in LDS and ``out`` must not overlap itself or any input.
     """
     from ...jit.utils.chip_info import get_gfx_runtime
 
@@ -1498,7 +1510,7 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         return None
     if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
         return None
-    if qkv.dtype not in (torch.bfloat16, torch.float16):
+    if qkv.dim() == 0 or qkv.dtype not in (torch.bfloat16, torch.float16):
         return None
     total = qkv.shape[0]
     if qkv.dim() == 4:
@@ -1520,10 +1532,10 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         inner_ok = qkv.stride(-1) == 1
     else:
         return None
-    if not inner_ok or head_dim % 16 != 0 or total < 1:
+    if not inner_ok or head_dim < 1 or head_dim % 16 != 0 or total < 1:
         return None
     tok = qkv.stride(0) if total > 1 else 3 * num_heads * head_dim
-    if tok % 8 != 0 or qkv.data_ptr() % 16 != 0:
+    if tok < num_heads * head_dim or tok % 8 != 0 or qkv.data_ptr() % 16 != 0:
         return None
     for t in (cos, sin):
         if (
@@ -1564,14 +1576,21 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         out.shape != (total, num_heads, head_dim)
         or out.dtype != qkv.dtype
         or out.device != qkv.device
+        or _has_unsupported_internal_overlap(out)
+        or any(_storage_overlaps(out, t) for t in (qkv, cos, sin, cu_seqlens))
     ):
         return None
     # Per-sequence buffer descriptors address with 32-bit byte offsets.
     if ((max_seqlen - 1) * tok + 3 * num_heads * head_dim) * 2 >= 2**31:
         return None
+    if ((max_seqlen - 1) * cos.stride(0) + head_dim // 2) * cos.element_size() >= 2**31:
+        return None
 
     batch = cu_seqlens.numel() - 1
     num_waves, block_n = _gfx11_varlen_rope_config(max_seqlen, num_heads, batch)
+    # The builder can disable double buffering, but one tile must fit.
+    if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+        return None
     head_group = None
     row = qkv.view(total, 3 * num_heads * head_dim) if qkv.dim() != 4 else None
     if row is None:
