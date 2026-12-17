@@ -12,6 +12,7 @@ Unsupported inputs return None so callers can use their existing path.
 import torch
 
 from .kernels.gdn_prefix_gfx1201 import build as _build_prefix
+from .kernels.gdn_wy_gfx1201 import build as _build_wy
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 
@@ -61,3 +62,43 @@ def gdn_prefix_kkt(k, g, beta, cu_seqlens, chunk_indices):
             torch.cuda.current_stream(k.device),
         )
     return prefix, a
+
+
+def gdn_solve_wy(a, k, v, prefix, beta, cu_seqlens, chunk_indices):
+    """Return BF16 W and U in [1,T,16,128] without materializing the inverse.
+
+    Pass the FP32 strict lower matrix and natural-log prefix returned by
+    gdn_prefix_kkt. Values must match the key layout. For fewer than 64
+    packed tokens or when the caller needs the inverse, use the separate ops.
+    """
+    if not _supported(k, prefix, beta, cu_seqlens, chunk_indices):
+        return None
+    n = k.shape[1]
+    if (
+        n < 64
+        or not all(
+            torch.is_tensor(x)
+            and x.device == k.device
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            for x in (a, v)
+        )
+        or a.shape != (1, n, 16, 64)
+        or a.dtype != torch.float32
+        or v.shape != k.shape
+        or v.dtype != k.dtype
+    ):
+        return None
+    with torch.cuda.device(k.device):
+        w = torch.empty_like(k)
+        u = torch.empty_like(v)
+        _run_compiled(
+            _build_wy(k.device),
+            *(
+                ptr_arg(x)
+                for x in (a, k, v, prefix, beta, cu_seqlens, chunk_indices, w, u)
+            ),
+            chunk_indices.shape[0],
+            torch.cuda.current_stream(k.device),
+        )
+    return w, u
