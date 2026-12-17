@@ -1006,9 +1006,49 @@ def run_gfx1201_prefix(lengths):
     return ret
 
 
+@benchmark()
+def run_gfx1201_wy(lengths):
+    from aiter.ops.flydsl.gdn_gfx1201 import gdn_prefix_kkt, gdn_solve_wy
+
+    k, v, g, beta, cu, ci = _gfx1201_inputs(lengths)
+    prefix, a = gdn_prefix_kkt(k, g, beta, cu, ci)
+    assert gdn_solve_wy(a, k, v.half(), prefix, beta, cu, ci) is None
+    assert gdn_solve_wy(a.half(), k, v, prefix, beta, cu, ci) is None
+    assert gdn_solve_wy(a, k, v, prefix, beta, cu, ci.long()) is None
+    if sum(lengths) < BT:
+        assert gdn_solve_wy(a, k, v, prefix, beta, cu, ci) is None
+        return None
+    refs = run_torch_gdn_prepare(k, v, g, beta, seq_lens=lengths, use_exp2=False)[:2]
+    ret = {}
+    candidates = {"FlyDSL": lambda: gdn_solve_wy(a, k, v, prefix, beta, cu, ci)}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn, num_iters=PERF_ITERS, num_warmup=PERF_WARMUP)
+        assert out is not None
+        errors = []
+        for want, got in zip(refs, out):
+            want = want.transpose(1, 2).float()
+            assert (got.float() - want).norm() / want.norm() < 0.005
+            errors.append(
+                checkAllclose(want, got.float(), atol=ATOL_WU, rtol=0.01, msg=name)
+            )
+        nbytes = sum(x.nbytes for x in (a, k, v, prefix, beta, cu, ci, *out))
+        # Equivalent dense WY products only, excluding the triangular solve.
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = 4 * ci.shape[0] * 16 * BT**2 * 128 / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = max(errors)
+    return ret
+
+
 def _run_gfx1201():
     cases = [(1,), (63,), (64,), (65,), (1, 63, 64, 65), (2043, 5), (8192,)]
     _summarize("gfx1201 prefix KKT", [run_gfx1201_prefix(lens) for lens in cases])
+    rows = []
+    for lens in cases:
+        row = run_gfx1201_wy(lens)
+        if sum(lens) >= BT:
+            rows.append(row)
+    _summarize("gfx1201 solve WY", rows)
 
 
 def main():
