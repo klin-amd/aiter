@@ -1489,14 +1489,21 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
 
     Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
     supported here, so the caller falls back to the unfused path. gfx110x /
-    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``.
+    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``. On gfx1201 the specialized
+    path accepts contiguous bf16 QKV and tables, 16 heads of dimension 64,
+    default scale, and a maximum sequence length up to 8160.
     """
-    from ...jit.utils.chip_info import get_gfx_runtime
-
-    gfxip = get_gfx_runtime()
-    if not gfxip.startswith(("gfx110", "gfx115")):
-        return None
     if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
+        return None
+    gfxip = getattr(torch.cuda.get_device_properties(qkv.device), "gcnArchName", "")
+    gfxip = gfxip.split(":")[0]
+    if gfxip == "gfx1201":
+        from .fmha_gfx1201 import flash_attn_varlen_qkv_rope_fwd_gfx1201
+
+        return flash_attn_varlen_qkv_rope_fwd_gfx1201(
+            qkv, num_heads, cos, sin, cu_seqlens, max_seqlen, softmax_scale, out
+        )
+    if not gfxip.startswith(("gfx110", "gfx115")):
         return None
     if qkv.dtype not in (torch.bfloat16, torch.float16):
         return None
