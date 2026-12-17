@@ -79,6 +79,7 @@ def build_flash_attn_paged_decode_module_gfx11(
     descale=False,
     fast_fp_math=True,
     unsafe_fp_math=True,
+    rdna4=False,
 ):
     """Build the gfx11 paged-KV decode forward and return its launcher.
 
@@ -200,32 +201,49 @@ def build_flash_attn_paged_decode_module_gfx11(
         vt: fx.Array[elem, LDS_ELEMS, 16]
 
     def _wmma(a, b, acc):
-        if const_expr(is_bf16):
-            return fx.rocdl.wmma_f32_16x16x16_bf16(
-                acc.type, a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc
-            ).result
-        return fx.rocdl.wmma_f32_16x16x16_f16(acc.type, a, b, acc).result
+        if const_expr(rdna4):
+            atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 16, elem, fx.Float32))
+            av = fx.make_rmem_tensor(8, elem)
+            bv = fx.make_rmem_tensor(8, elem)
+            cv = fx.make_rmem_tensor(8, fx.Float32)
+            av.store(Vec(a))
+            bv.store(Vec(b))
+            cv.store(Vec(acc))
+            fx.gemm(atom, cv, av, bv, cv)
+            return Vec(cv.load())
+        else:
+            if const_expr(is_bf16):
+                return fx.rocdl.wmma_f32_16x16x16_bf16(
+                    acc.type, a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc
+                ).result
+            return fx.rocdl.wmma_f32_16x16x16_f16(acc.type, a, b, acc).result
 
     def _lds_wait():
-        # Within one wave: its LDS reads and writes complete in order; wait for
-        # them before its V^T tile is overwritten or read back.
-        _llvm.inline_asm(
-            res=None,
-            operands_=[],
-            asm_string="s_waitcnt lgkmcnt(0)",
-            constraints="",
-            has_side_effects=True,
-        )
+        if const_expr(rdna4):
+            fx.gpu.barrier()
+        else:
+            # Within one wave: its LDS reads and writes complete in order; wait for
+            # them before its V^T tile is overwritten or read back.
+            _llvm.inline_asm(
+                res=None,
+                operands_=[],
+                asm_string="s_waitcnt lgkmcnt(0)",
+                constraints="",
+                has_side_effects=True,
+            )
 
     def _barrier():
-        # Across the waves: LDS traffic done, then meet.
-        _llvm.inline_asm(
-            res=None,
-            operands_=[],
-            asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
-            constraints="",
-            has_side_effects=True,
-        )
+        if const_expr(rdna4):
+            fx.gpu.barrier()
+        else:
+            # Across the waves: LDS traffic done, then meet.
+            _llvm.inline_asm(
+                res=None,
+                operands_=[],
+                asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
+                constraints="",
+                has_side_effects=True,
+            )
 
     def _exp2(x):
         return fx.Float32(fx.rocdl.exp2(T.f32, fx.Float32(x).ir_value()))
@@ -392,13 +410,16 @@ def build_flash_attn_paged_decode_module_gfx11(
         def load_q():
             vecs = []
             for c in range_constexpr(NDW):
-                lo = zero_e8
-                hi = zero_e8
-                if const_expr(16 * c < D):  # a partial last chunk only at NWD 1
-                    lo = g_load8(q_buf, q_off + 16 * c)
-                if const_expr(16 * c + 8 < D):
-                    hi = g_load8(q_buf, q_off + 16 * c + 8)
-                vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
+                if const_expr(rdna4):
+                    vecs.append(Vec(g_load8(q_buf, q_off + 16 * c + hh * 8)))
+                else:
+                    lo = zero_e8
+                    hi = zero_e8
+                    if const_expr(16 * c < D):  # a partial last chunk only at NWD 1
+                        lo = g_load8(q_buf, q_off + 16 * c)
+                    if const_expr(16 * c + 8 < D):
+                        hi = g_load8(q_buf, q_off + 16 * c + 8)
+                    vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
             return vecs
 
         if const_expr(not q_reload):
@@ -407,13 +428,16 @@ def build_flash_attn_paged_decode_module_gfx11(
         # ---- K rows straight into the A operand: lane L%16 holds key L%16 ----
         def k_vec(addr, c):
             """Columns col0 + 16c .. col0 + 16c + 15 of the K row at `addr`."""
-            lo = zero_e8
-            hi = zero_e8
-            if const_expr(16 * c < D):
-                lo = load8_at(addr, col0 + 16 * c)
-            if const_expr(16 * c + 8 < D):
-                hi = load8_at(addr, col0 + 16 * c + 8)
-            return Vec(lo).shuffle(Vec(hi), CONCAT16)
+            if const_expr(rdna4):
+                return Vec(load8_at(addr, col0 + 16 * c + hh * 8))
+            else:
+                lo = zero_e8
+                hi = zero_e8
+                if const_expr(16 * c < D):
+                    lo = load8_at(addr, col0 + 16 * c)
+                if const_expr(16 * c + 8 < D):
+                    hi = load8_at(addr, col0 + 16 * c + 8)
+                return Vec(lo).shuffle(Vec(hi), CONCAT16)
 
         # ---- V slice staging: global (gathered) -> VGPRs -> LDS as V^T ----
         def v_block(i):
@@ -561,7 +585,10 @@ def build_flash_attn_paged_decode_module_gfx11(
                 row = []
                 for si in range_constexpr(8):
                     x = fx.Float32(s_acc[kb][si])
-                    key = key0 + kb * 16 + 2 * si + hh
+                    if const_expr(rdna4):
+                        key = key0 + kb * 16 + si + 8 * hh
+                    else:
+                        key = key0 + kb * 16 + 2 * si + hh
                     x = (key > q_lim).select(fx.Float32(NEG_BIG), x)
                     x = (key >= seq_kv).select(fx.Float32(NEG_BIG), x)
                     row.append(x)
@@ -594,23 +621,29 @@ def build_flash_attn_paged_decode_module_gfx11(
                 ownp = [
                     pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
                 ]
-                partp = [
-                    ownp[j2].shuffle_xor(16, WAVE_SIZE) for j2 in range_constexpr(4)
-                ]
-                dwords = []
-                for j2 in range_constexpr(4):
-                    dwords.append(
-                        fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_even))
-                    )
-                    dwords.append(
-                        fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd))
-                    )
-                p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
+                if const_expr(rdna4):
+                    p_vec = Vec.from_elements(ownp, fx.Int32).bitcast(elem)
+                else:
+                    partp = [
+                        ownp[j2].shuffle_xor(16, WAVE_SIZE) for j2 in range_constexpr(4)
+                    ]
+                    dwords = []
+                    for j2 in range_constexpr(4):
+                        dwords.append(
+                            fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_even))
+                        )
+                        dwords.append(
+                            fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd))
+                        )
+                    p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
                 for dc in range_constexpr(NDW):
                     a_off = vt_base + (dc * 16 + l16) * V_ROW + kb * 16
                     if const_expr(SR > 0):
                         a_off = a_off + (dc * 16 // SR) * SKEW + lskew
-                    a = lds_v16(a_off)
+                    if const_expr(rdna4):
+                        a = Vec(lds_view(a_off + hh * 8, 8).load())
+                    else:
+                        a = lds_v16(a_off)
                     o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
 
             # The V^T reads above complete before the next tile overwrites them.
@@ -647,16 +680,27 @@ def build_flash_attn_paged_decode_module_gfx11(
             for dc in range_constexpr(NDW):
                 if const_expr(dc * 16 < D):
                     o = Vec(results[2 + dc])
-                    own = [fx.Float32(o[si]) * inv for si in range_constexpr(8)]
-                    part = [
-                        own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)
-                    ]
-                    ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
-                    od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
-                    out = []
-                    for si in range_constexpr(4):
-                        out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
-                        out.append(is_h0.select(od[si], od[si + 4]).to(elem))
+                    if const_expr(rdna4):
+                        out = [
+                            (fx.Float32(o[si]) * inv).to(elem)
+                            for si in range_constexpr(8)
+                        ]
+                    else:
+                        own = [fx.Float32(o[si]) * inv for si in range_constexpr(8)]
+                        part = [
+                            own[si].shuffle_xor(16, WAVE_SIZE)
+                            for si in range_constexpr(8)
+                        ]
+                        ev = [
+                            is_h0.select(own[si], part[si]) for si in range_constexpr(8)
+                        ]
+                        od = [
+                            is_h0.select(part[si], own[si]) for si in range_constexpr(8)
+                        ]
+                        out = []
+                        for si in range_constexpr(4):
+                            out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
+                            out.append(is_h0.select(od[si], od[si + 4]).to(elem))
                     off = q_off + dc * 16 + hh * 8
                     if const_expr(dc * 16 + 8 >= D):
                         # D % 16 == 8: the upper half is padding; drop it.
@@ -716,13 +760,18 @@ def build_flash_attn_paged_decode_module_gfx11(
                 own = [fx.Float32(o[si]) for si in range_constexpr(8)]
                 if const_expr(descale):
                     own = [x * v_desc for x in own]
-                part = [own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)]
-                ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
-                od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
-                vals = []
-                for si in range_constexpr(4):
-                    vals.append(is_h0.select(ev[si], ev[si + 4]))
-                    vals.append(is_h0.select(od[si], od[si + 4]))
+                if const_expr(rdna4):
+                    vals = own
+                else:
+                    part = [
+                        own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)
+                    ]
+                    ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
+                    od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
+                    vals = []
+                    for si in range_constexpr(4):
+                        vals.append(is_h0.select(ev[si], ev[si + 4]))
+                        vals.append(is_h0.select(od[si], od[si + 4]))
                 for h4 in range_constexpr(2):
                     buf_copy_store(
                         o_tab,

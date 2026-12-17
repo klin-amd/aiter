@@ -88,6 +88,7 @@ def build_flash_attn_paged_module_gfx11(
     descale=False,
     fast_fp_math=True,
     unsafe_fp_math=True,
+    rdna4=False,
 ):
     """Build the gfx11 paged-KV forward and return its launcher.
 
@@ -246,22 +247,36 @@ def build_flash_attn_paged_module_gfx11(
         kv: fx.Array[elem, BUF * NBUF + S_ELEMS, 16]
 
     def _wmma(a, b, acc):
-        if const_expr(is_bf16):
-            return fx.rocdl.wmma_f32_16x16x16_bf16(
-                acc.type, a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc
-            ).result
-        return fx.rocdl.wmma_f32_16x16x16_f16(acc.type, a, b, acc).result
+        if const_expr(rdna4):
+            atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 16, elem, fx.Float32))
+            av = fx.make_rmem_tensor(8, elem)
+            bv = fx.make_rmem_tensor(8, elem)
+            cv = fx.make_rmem_tensor(8, fx.Float32)
+            av.store(Vec(a))
+            bv.store(Vec(b))
+            cv.store(Vec(acc))
+            fx.gemm(atom, cv, av, bv, cv)
+            return Vec(cv.load())
+        else:
+            if const_expr(is_bf16):
+                return fx.rocdl.wmma_f32_16x16x16_bf16(
+                    acc.type, a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc
+                ).result
+            return fx.rocdl.wmma_f32_16x16x16_f16(acc.type, a, b, acc).result
 
     def _lds_barrier():
-        # Waits on LDS only. gpu.barrier() also drains vmcnt, which would block on
-        # the next tile's global prefetch issued at the top of the iteration.
-        _llvm.inline_asm(
-            res=None,
-            operands_=[],
-            asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
-            constraints="",
-            has_side_effects=True,
-        )
+        if const_expr(rdna4):
+            fx.gpu.barrier()
+        else:
+            # Waits on LDS only. gpu.barrier() also drains vmcnt, which would block on
+            # the next tile's global prefetch issued at the top of the iteration.
+            _llvm.inline_asm(
+                res=None,
+                operands_=[],
+                asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
+                constraints="",
+                has_side_effects=True,
+            )
 
     def _exp2(x):
         # Arguments are <= 0 (<= -huge for masked keys); a flushed denormal is fine.
@@ -475,13 +490,16 @@ def build_flash_attn_paged_module_gfx11(
             def load_q():
                 vecs = []
                 for c in range_constexpr(NDW):
-                    lo = zero_e8
-                    hi = zero_e8
-                    if const_expr(16 * c < D):  # a partial last chunk only at DS 1
-                        lo = g_load8(q_buf, q_base + 16 * c)
-                    if const_expr(16 * c + 8 < D):
-                        hi = g_load8(q_buf, q_base + 16 * c + 8)
-                    vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
+                    if const_expr(rdna4):
+                        vecs.append(Vec(g_load8(q_buf, q_base + 16 * c + hh * 8)))
+                    else:
+                        lo = zero_e8
+                        hi = zero_e8
+                        if const_expr(16 * c < D):  # a partial last chunk only at DS 1
+                            lo = g_load8(q_buf, q_base + 16 * c)
+                        if const_expr(16 * c + 8 < D):
+                            hi = g_load8(q_buf, q_base + 16 * c + 8)
+                        vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
                 return vecs
 
             if const_expr(not q_reload):
@@ -758,7 +776,15 @@ def build_flash_attn_paged_module_gfx11(
                 s_accs = [zero8 for _ in range_constexpr(NK)]
 
                 def k_operand(c, kb):
-                    return lds_v16(cur + (kb * 16 + l16) * K_ROW + col0 + 16 * c)
+                    if const_expr(rdna4):
+                        return Vec(
+                            lds_view(
+                                cur + (kb * 16 + l16) * K_ROW + col0 + 16 * c + hh * 8,
+                                8,
+                            ).load()
+                        )
+                    else:
+                        return lds_v16(cur + (kb * 16 + l16) * K_ROW + col0 + 16 * c)
 
                 def s_step(a, c, kb):
                     s_accs[kb] = _wmma(a, qv[c], s_accs[kb])
@@ -776,7 +802,10 @@ def build_flash_attn_paged_module_gfx11(
                     for si in range_constexpr(8):
                         x = fx.Float32(acc[si])
                         if const_expr(causal or mask_tail):
-                            key = j32 * BLOCK_N + kb * 16 + 2 * si + hh
+                            if const_expr(rdna4):
+                                key = j32 * BLOCK_N + kb * 16 + si + 8 * hh
+                            else:
+                                key = j32 * BLOCK_N + kb * 16 + 2 * si + hh
                         if const_expr(causal):
                             x = (key > q_lim).select(fx.Float32(NEG_BIG), x)
                         if const_expr(mask_tail):
@@ -813,18 +842,26 @@ def build_flash_attn_paged_module_gfx11(
                     ownp = [
                         pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
                     ]
-                    partp = [
-                        ownp[j2].shuffle_xor(16, WAVE_SIZE) for j2 in range_constexpr(4)
-                    ]
-                    dwords = []
-                    for j2 in range_constexpr(4):
-                        dwords.append(
-                            fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_even))
-                        )
-                        dwords.append(
-                            fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd))
-                        )
-                    p_vecs.append(Vec.from_elements(dwords, fx.Int32).bitcast(elem))
+                    if const_expr(rdna4):
+                        p_vecs.append(Vec.from_elements(ownp, fx.Int32).bitcast(elem))
+                    else:
+                        partp = [
+                            ownp[j2].shuffle_xor(16, WAVE_SIZE)
+                            for j2 in range_constexpr(4)
+                        ]
+                        dwords = []
+                        for j2 in range_constexpr(4):
+                            dwords.append(
+                                fx.Int32(
+                                    fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_even)
+                                )
+                            )
+                            dwords.append(
+                                fx.Int32(
+                                    fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd)
+                                )
+                            )
+                        p_vecs.append(Vec.from_elements(dwords, fx.Int32).bitcast(elem))
 
                 # ---- O^T += V^T P^T, the V^T operands from LDS ----
                 def v_operand(kb, dc):
@@ -832,7 +869,10 @@ def build_flash_attn_paged_module_gfx11(
                     off = cur + K_SIZE + (col0 + dc * 16 + l16) * V_ROW + kb * 16
                     if const_expr(SR > 0):
                         off = off + ((col0 + dc * 16) // SR) * 8 + lskew
-                    return lds_v16(off)
+                    if const_expr(rdna4):
+                        return Vec(lds_view(off + hh * 8, 8).load())
+                    else:
+                        return lds_v16(off)
 
                 def o_step(a, kb, dc):
                     o_acc[dc] = Vec(_wmma(a, p_vecs[kb], o_acc[dc]))
@@ -881,19 +921,30 @@ def build_flash_attn_paged_module_gfx11(
             for dc in range_constexpr(NDW):
                 if const_expr(dc * 16 < D):
                     o = Vec(results[2 + dc])
-                    # Lane L holds d = 16*dc + 2*si + L/16. After a swap with lane L^16
-                    # both lanes see all 16 d of the query; lanes 0-15 store d 0..7 and
-                    # lanes 16-31 store d 8..15.
-                    own = [fx.Float32(o[si]) * inv for si in range_constexpr(8)]
-                    part = [
-                        own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)
-                    ]
-                    ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
-                    od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
-                    out = []
-                    for si in range_constexpr(4):
-                        out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
-                        out.append(is_h0.select(od[si], od[si + 4]).to(elem))
+                    if const_expr(rdna4):
+                        out = [
+                            (fx.Float32(o[si]) * inv).to(elem)
+                            for si in range_constexpr(8)
+                        ]
+                    else:
+                        # Lane L holds d = 16*dc + 2*si + L/16. After a swap with lane L^16
+                        # both lanes see all 16 d of the query; lanes 0-15 store d 0..7 and
+                        # lanes 16-31 store d 8..15.
+                        own = [fx.Float32(o[si]) * inv for si in range_constexpr(8)]
+                        part = [
+                            own[si].shuffle_xor(16, WAVE_SIZE)
+                            for si in range_constexpr(8)
+                        ]
+                        ev = [
+                            is_h0.select(own[si], part[si]) for si in range_constexpr(8)
+                        ]
+                        od = [
+                            is_h0.select(part[si], own[si]) for si in range_constexpr(8)
+                        ]
+                        out = []
+                        for si in range_constexpr(4):
+                            out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
+                            out.append(is_h0.select(od[si], od[si + 4]).to(elem))
                     off = q_base + dc * 16 + hh * 8
                     if const_expr(dc * 16 + 8 >= D):
                         # D % 16 == 8: the upper half is padding. Point it past the

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""vLLM-style paged attention (the ``unified_attention`` form) on gfx11 with the
+"""vLLM-style paged attention on gfx11 and gfx1201 with the
 FlyDSL kernels: ``flydsl_unified_attention`` takes one step's batch of prefill
 chunks and decode tokens over a paged KV cache and writes ``out``. It is a
 separate entry point with the ``unified_attention`` signature: the caller (an
@@ -40,6 +40,7 @@ __all__ = [
     "flydsl_unified_attention_gfx11",
     "gfx11_paged_supported",
     "gfx11_paged_unsupported_reason",
+    "gfx1201_paged_unsupported_reason",
 ]
 
 _DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "f16"}
@@ -65,6 +66,11 @@ _TUNE = {
     # per sequence writing the rows itself (False)
     "mixed_segments": True,
 }
+
+
+def _device_arch(device):
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").split(":")[0]
 
 
 @functools.lru_cache(maxsize=64)
@@ -93,6 +99,7 @@ def _prefill_kernel(
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_paged_module_gfx11(
+        rdna4=_device_arch(device_index) == "gfx1201",
         num_heads=H,
         head_dim=D,
         page_size=page,
@@ -140,6 +147,7 @@ def _decode_kernel(
     descale,
 ):
     return build_flash_attn_paged_decode_module_gfx11(
+        rdna4=_device_arch(device_index) == "gfx1201",
         num_heads=H,
         head_dim=D,
         page_size=page,
@@ -189,7 +197,7 @@ def _fit_d_split(D, n):
     return n
 
 
-def _decode_tile(D, batch, HKV):
+def _decode_tile(D, batch, HKV, *, rdna4_target=0):
     """(block_n, vt_rows, d_split, q_reload) of the decode kernel. gfx1151
     sweep, head_dim 256 (8 / 2 heads): up to 32 (sequence, KV head) pairs
     16-key tiles over two waves; beyond that 32-key tiles over four waves with
@@ -197,7 +205,9 @@ def _decode_tile(D, batch, HKV):
     32-256, 1.2-1.5x with two waves). Head_dim 128 (32 / 8 heads): 16-key
     tiles over two waves (speculative 8 x 4 1.85x instead of 1.43x, the rest
     within 2% of any other variant; large batches are DRAM bound)."""
-    if D > 128:
+    if rdna4_target:
+        bn, vt, ds, qr = 16, 4, 4, False
+    elif D > 128:
         bn, vt, ds, qr = (16, 8, 2, False) if batch * HKV <= 32 else (32, 8, 4, True)
     else:
         bn, vt, ds, qr = 16, 8, 2, False
@@ -239,6 +249,12 @@ def _prefill_tile(arch, max_q, max_k, H, D, batch, total_q):
         if len(rest) > 3:
             pad = (int(rest[2]), int(rest[3]))
         return int(nw), int(bn), int(vt), int(ds), bool(db), qr, wpe, pad, None
+    if arch == "gfx1201":
+        # The 2048-token chunks often contain several short queries. Use
+        # the total to size the grid, including batches with no long query.
+        if total_q >= 1024 or (max_q >= 512 and max_k >= 2048):
+            return 8, 16, 2, 1, True, False, None, pad, None
+        return 8, 16, 4, 2, True, False, None, pad, None
     if D > 128:
         if (total_q <= 768 or max_k <= 512) and D % 32 == 0:
             return 8, 16, 8, 2, True, False, None, pad, None
@@ -263,21 +279,33 @@ def _prefill_tile(arch, max_q, max_k, H, D, batch, total_q):
     return num_waves, block_n, vt_rows, 1, True, False, None, pad, head_group
 
 
-def _num_segments(batch, HKV, max_seqlen_k, block_n, D):
+def _num_segments(batch, HKV, max_seqlen_k, block_n, D, *, rdna4_target=0):
     """KV segments for the decode kernel: enough workgroups to reach the
     target (gfx1151 sweeps: 160 at head_dim 256, 128 at head_dim 128, where
     16 x 2 speculative tokens run 0.97x the Triton kernel unsplit and 0.91x
     split in two), at least one tile per segment, at most ``max_segments``."""
-    target = int(_TUNE["target_wgs"]) or (160 if D > 128 else 128)
+    target = int(_TUNE["target_wgs"]) or (
+        rdna4_target or (160 if D > 128 else 128)
+    )
+    limit = int(_TUNE["max_segments"])
+    if rdna4_target == 120 and not _TUNE["target_wgs"]:
+        limit = min(limit, 24)
     want = -(-target // max(1, batch * HKV))
     tiles = -(-max_seqlen_k // block_n)
-    return int(max(1, min(want, tiles, int(_TUNE["max_segments"]))))
+    return int(max(1, min(want, tiles, limit)))
 
 
 def _descale_ok(t):
     return t is None or (
         torch.is_tensor(t) and t.numel() == 1 and t.dtype == torch.float32 and t.is_cuda
     )
+
+
+def gfx1201_paged_unsupported_reason(q, *args, **kwargs):
+    """Opt in to the RDNA4 implementation only for validated gfx1201 inputs."""
+    if not q.is_cuda or _device_arch(q.device) != "gfx1201":
+        return "expected gfx1201"
+    return gfx11_paged_unsupported_reason(q, *args, **kwargs)
 
 
 def gfx11_paged_unsupported_reason(
@@ -345,6 +373,12 @@ def gfx11_paged_unsupported_reason(
         return "shapes: q / out [total_q, heads, head_dim], k / v [blocks, page, kv_heads, head_dim]"
     total_q, H, D = q.shape
     _, page, HKV, dk = k.shape
+    if (
+        q.is_cuda
+        and _device_arch(q.device) == "gfx1201"
+        and (H, HKV, D, page, q.dtype) != (8, 2, 256, 576, torch.bfloat16)
+    ):
+        return "gfx1201 requires BF16, H=8, HKV=2, D=256, page=576"
     if dk != D or D % 8 != 0:
         return f"head_dim {D} / {dk} (must match and be a multiple of 8)"
     if page % 8 != 0:
@@ -438,7 +472,7 @@ def flydsl_unified_attention(
             f"flydsl_unified_attention (gfx11) does not take this call: {why}"
         )
     if arch is None:
-        arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+        arch = _device_arch(q.device)
     return flydsl_unified_attention_gfx11(
         q,
         k,
@@ -482,7 +516,19 @@ def flydsl_unified_attention_gfx11(
     stream = torch.cuda.current_stream(q.device)
     short = _short_limit(H, HKV)
     max_q, max_k = int(max_seqlen_q), int(max_seqlen_k)
-    bn, vt, ds, qr, (vpad, skr, slots) = _decode_tile(D, batch, HKV)
+    # On RDNA4, shorter mixed batches benefit from a four-wave decode
+    # tile and scheduled LDS reads. Keep the large prefill tile unchanged.
+    rdna4_target = 0
+    if arch == "gfx1201":
+        if max_q == 1 and batch <= 3:
+            rdna4_target = 120
+        elif max_q == 1 and batch <= 6:
+            rdna4_target = 192
+        elif short < max_q < 1024 and 4 <= batch <= 10:
+            rdna4_target = 192 if batch <= 6 else 224
+    bn, vt, ds, qr, (vpad, skr, slots) = _decode_tile(
+        D, batch, HKV, rdna4_target=rdna4_target
+    )
     k_strides = tuple(int(s) for s in k.stride()[:3])
     v_strides = tuple(int(s) for s in v.stride()[:3])
     # Kernels specialized on descales being present: without them the scale
@@ -520,7 +566,7 @@ def flydsl_unified_attention_gfx11(
                 else int(_TUNE["prefill_lds_prefetch"])
             ),
             (
-                False
+                bool(rdna4_target)
                 if _TUNE["prefill_lds_sched"] is None
                 else bool(_TUNE["prefill_lds_sched"])
             ),
@@ -551,8 +597,10 @@ def flydsl_unified_attention_gfx11(
 
     # The short sequences: their keys split into segments so that the grid
     # fills the GPU (the batch may hold long sequences too: an upper bound).
-    nseg = _num_segments(batch, HKV, max_k, bn, D)
-    if max_q > short and not _TUNE["mixed_segments"]:
+    nseg = _num_segments(batch, HKV, max_k, bn, D, rdna4_target=rdna4_target)
+    if max_q > short and (
+        not _TUNE["mixed_segments"] or (arch == "gfx1201" and batch == 1)
+    ):
         nseg = 1
     if nseg == 1:
         # Enough workgroups without splitting: the rows are written directly.
