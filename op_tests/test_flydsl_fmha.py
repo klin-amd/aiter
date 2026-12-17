@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_flash_attn_func, flydsl_fp8_quant
 from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
@@ -1191,6 +1191,57 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         p = torch.softmax((qi @ ki.transpose(1, 2)) / math.sqrt(head_dim), dim=-1)
         outs.append((p @ vi).transpose(0, 1))
     return torch.cat(outs)
+
+
+@_gfx1201_only
+@pytest.mark.parametrize(
+    "lens,layout",
+    [
+        ([1, 0, 33, 192, 0], "s_w"),
+        ([577], "s_w"),
+        ([840], "s_1_w"),
+        ([2160], "s_1_w"),
+        ([572] * 16, "s_1_w"),
+        ([960] * 8, "s_1_w"),
+        ([961] * 8, "s_1_w"),
+        ([912] * 3, "s_1_w"),
+        ([257, 1, 0, 65, 97, 32], "s_3_h_d"),
+        ([2049, 63, 32], "s_w"),
+        ([1024, 1025, 7], "s_w"),
+        ([1025, 7, 0, 512], "s_3_h_d"),
+        ([4609, 31], "s_1_w"),
+    ],
+)
+def test_flydsl_fmha_gfx1201_varlen_qkv_rope(lens, layout):
+    x, qkv, cos, sin = _rope_inputs(
+        lens, 16, 64, torch.bfloat16, torch.bfloat16, layout
+    )
+    cu = _cu_seqlens(lens)
+    out = torch.full_like(x.view(-1, 3, 16, 64)[:, 0], float("nan"))
+    op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
+    result = op(qkv, 16, cos, sin, cu, max(lens), out=out)
+    assert result is out
+    ref = _rope_ref_fp32(x, cos, sin, lens, 16, 64)
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert rel < 1e-2, f"rel_err={rel:.3e}"
+    assert torch.equal(op(qkv, 16, cos, sin, cu, max(lens), 0.125), out)
+
+
+@_gfx1201_only
+def test_flydsl_fmha_gfx1201_varlen_qkv_rope_falls_through():
+    _, qkv, cos, sin = _rope_inputs([32], 16, 64, torch.bfloat16, torch.bfloat16, "s_w")
+    cu = _cu_seqlens([32])
+    op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
+    assert op(qkv, 8, cos, sin, cu, 32) is None
+    assert op(qkv.half(), 16, cos, sin, cu, 32) is None
+    assert op(qkv, 16, cos.float(), sin, cu, 32) is None
+    assert op(qkv, 16, cos, sin, cu.long(), 32) is None
+    assert op(qkv, 16, cos, sin, cu, 31) is None
+    assert op(qkv, 16, cos, sin, cu, 8161) is None
+    assert op(qkv, 16, cos, sin, cu, 32, softmax_scale=0.5) is None
+    assert op(qkv, 16, cos, sin, cu, 32, out=qkv) is None
+    alias = qkv.view(-1, 16, 64)[:32]
+    assert op(qkv, 16, cos, sin, cu, 32, out=alias) is None
 
 
 @_gfx11_only
@@ -3349,10 +3400,36 @@ def run_flydsl_fmha_optest(
     return ret
 
 
+@benchmark()
+def run_gfx1201_varlen_qkv_rope_optest(batch, length):
+    lens = [length] * batch
+    x, qkv, cos, sin = _rope_inputs(
+        lens, 16, 64, torch.bfloat16, torch.bfloat16, "s_1_w"
+    )
+    cu = _cu_seqlens(lens)
+    ref = _rope_ref_fp32(x, cos, sin, lens, 16, 64)
+    out = torch.full_like(ref, float("nan"), dtype=qkv.dtype)
+    op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
+    ret = {}
+    flops = 4 * batch * length**2 * 16 * 64
+    nbytes = sum(t.nbytes for t in (qkv, cos, sin, cu, out))
+    candidates = {"FlyDSL": lambda: op(qkv, 16, cos, sin, cu, length, out=out)}
+    for name, fn in candidates.items():
+        result, us = run_perftest(fn)
+        assert result is out
+        err = checkAllclose(ref, result.float(), rtol=2e-2, atol=2e-2, msg=name)
+        assert (result.float() - ref).norm() / ref.norm() < 1e-2
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
 def main():
-    if get_gfx() != "gfx1201":
+    if get_gfx_runtime() != "gfx1201":
         aiter.logger.warning(
-            "native FlyDSL FMHA op test unsupported on %s; skipping", get_gfx()
+            "native FlyDSL FMHA op test unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
@@ -3368,13 +3445,24 @@ def main():
     parser.add_argument(
         "-s",
         "--shape",
-        choices=[shape[0] for shape in _GFX1201_OPTEST_SHAPES],
+        choices=[shape[0] for shape in _GFX1201_OPTEST_SHAPES] + ["varlen_rope"],
         nargs="*",
         default=[shape[0] for shape in _GFX1201_OPTEST_SHAPES],
         help="Attention shape groups to sweep.",
     )
     args = parser.parse_args()
 
+    if "bf16" in args.dtype and "varlen_rope" in args.shape:
+        rope = [
+            run_gfx1201_varlen_qkv_rope_optest(b, n)
+            for b, n in itertools.product((3, 6), (168, 912, 2300))
+        ]
+        aiter.logger.info(
+            "gfx1201 BF16 varlen QKV RoPE (markdown):\n%s",
+            pd.DataFrame(rope).to_markdown(index=False),
+        )
+        if args.shape == ["varlen_rope"]:
+            return
     _optest_gfx1201_contracts()
     rows = []
     for dtype, config in itertools.product(args.dtype, _GFX1201_OPTEST_SHAPES):
