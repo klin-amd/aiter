@@ -947,7 +947,77 @@ def _configure_noise_filters():
     )
 
 
+def _gfx1201_inputs(lengths):
+    shape = GDNShape(t=sum(lengths), hg=16, h=16, seq_lens=lengths)
+    k, v, g, beta = _make_prepare_inputs(1, shape, torch.bfloat16)
+    k = torch.nn.functional.normalize(k.float(), dim=-1).bfloat16()
+    cu = _make_cu_seqlens(shape).int()
+    pairs = [
+        (seq, j) for seq, n in enumerate(lengths) for j in range((n + BT - 1) // BT)
+    ]
+    ci = torch.tensor(pairs, dtype=torch.int32)
+    return k, v, g, beta, cu, ci
+
+
+def _gfx1201_reference(k, g, beta, lengths):
+    prefix = torch.empty_like(g)
+    a = g.new_zeros((*g.shape, BT))
+    pos = 0
+    for n in lengths:
+        for start in range(0, n, BT):
+            size = min(BT, n - start)
+            rows = slice(pos, pos + size)
+            gc = g[0, rows].cumsum(0)
+            prefix[0, rows] = gc
+            keys = k[0, rows].transpose(0, 1).float()
+            scaled = (keys * beta[0, rows].T.unsqueeze(-1)).bfloat16().float()
+            delta = gc.T[:, :, None] - gc.T[:, None, :]
+            dot = scaled @ keys.transpose(-1, -2)
+            a[0, rows, :, :size] = (dot * delta.exp()).tril(-1).transpose(0, 1)
+            pos += size
+    return prefix, a
+
+
+@benchmark()
+def run_gfx1201_prefix(lengths):
+    from aiter.ops.flydsl.gdn_gfx1201 import gdn_prefix_kkt
+
+    k, _, g, beta, cu, ci = _gfx1201_inputs(lengths)
+    assert gdn_prefix_kkt(k.half(), g, beta, cu, ci) is None
+    assert gdn_prefix_kkt(k, g, beta, cu.long(), ci) is None
+    assert gdn_prefix_kkt(k, g, beta, cu, None) is None
+    assert gdn_prefix_kkt(k, g.half(), beta, cu, ci) is None
+    assert gdn_prefix_kkt(k, g, beta, cu, ci[:0]) is None
+    ref = _gfx1201_reference(k, g, beta, lengths)
+    ret = {}
+    candidates = {"FlyDSL": lambda: gdn_prefix_kkt(k, g, beta, cu, ci)}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn, num_iters=PERF_ITERS, num_warmup=PERF_WARMUP)
+        assert out is not None
+        for want, got in zip(ref, out):
+            torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-4)
+        err = checkAllclose(ref[1], out[1], atol=1e-5, rtol=1e-4, msg=name)
+        nbytes = sum(x.nbytes for x in (k, g, beta, cu, ci, *out))
+        # Count the dense dot products issued for padded 64-token chunks.
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = 2 * ci.shape[0] * 16 * BT**2 * 128 / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def _run_gfx1201():
+    cases = [(1,), (63,), (64,), (65,), (1, 63, 64, 65), (2043, 5), (8192,)]
+    _summarize("gfx1201 prefix KKT", [run_gfx1201_prefix(lens) for lens in cases])
+
+
 def main():
+    # On a mixed host the system GPU can differ from the visible Torch device.
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if getattr(props, "gcnArchName", "").split(":")[0] == "gfx1201":
+            _run_gfx1201()
+            return
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "FlyDSL GDN prepare unsupported on %s; skipping", get_gfx()
