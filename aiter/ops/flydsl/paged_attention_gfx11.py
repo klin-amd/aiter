@@ -96,6 +96,7 @@ def _prefill_kernel(
     k_strides,
     v_strides,
     descale,
+    packed_grid=False,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_paged_module_gfx11(
@@ -122,6 +123,7 @@ def _prefill_kernel(
         k_strides=k_strides,
         v_strides=v_strides,
         descale=descale,
+        packed_grid=packed_grid,
     )
 
 
@@ -284,9 +286,7 @@ def _num_segments(batch, HKV, max_seqlen_k, block_n, D, *, rdna4_target=0):
     target (gfx1151 sweeps: 160 at head_dim 256, 128 at head_dim 128, where
     16 x 2 speculative tokens run 0.97x the Triton kernel unsplit and 0.91x
     split in two), at least one tile per segment, at most ``max_segments``."""
-    target = int(_TUNE["target_wgs"]) or (
-        rdna4_target or (160 if D > 128 else 128)
-    )
+    target = int(_TUNE["target_wgs"]) or (rdna4_target or (160 if D > 128 else 128))
     limit = int(_TUNE["max_segments"])
     if rdna4_target == 120 and not _TUNE["target_wgs"]:
         limit = min(limit, 24)
@@ -575,6 +575,14 @@ def flydsl_unified_attention_gfx11(
             k_strides,
             v_strides,
             has_desc,
+            packed_grid=(
+                arch == "gfx1201"
+                and (H, HKV, D, page) == (8, 2, 256, 576)
+                and q.dtype == torch.bfloat16
+                and 6 <= batch <= 8
+                and total_q == 2048
+                and max_q >= 1024
+            ),
         )
         exe(
             q,
