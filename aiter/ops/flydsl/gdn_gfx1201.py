@@ -4,13 +4,15 @@
 """Packed GDN prefill for gfx1201, with token-major intermediates.
 
 Callers supply trusted contiguous int32 offsets [S+1] spanning the packed
-tokens and one [sequence, local chunk] pair per 64-token chunk. Their values
-stay on the device. The guards check shape and layout, not metadata contents.
+tokens and one [sequence, local chunk] pair per chunk (8 tokens for convolution,
+64 for prefix and WY). Guards check shape and layout. Metadata values stay
+on the device and must be validated by the caller.
 Unsupported inputs return None so callers can use their existing path.
 """
 
 import torch
 
+from .kernels.gdn_conv_gfx1201 import build as _build_conv
 from .kernels.gdn_prefix_gfx1201 import build as _build_prefix
 from .kernels.gdn_wy_gfx1201 import build as _build_wy
 from .kernels.tensor_shim import _run_compiled, ptr_arg
@@ -102,3 +104,109 @@ def gdn_solve_wy(a, k, v, prefix, beta, cu_seqlens, chunk_indices):
             torch.cuda.current_stream(k.device),
         )
     return w, u
+
+
+def gdn_conv_prep(
+    x,
+    weight,
+    state,
+    cu_seqlens,
+    state_indices,
+    has_history,
+    chunk_seq,
+    chunk_idx,
+    a,
+    b,
+    a_log,
+    dt_bias,
+    num_decodes,
+):
+    """Apply bias-free width-4 causal Conv1D, SiLU and packed GDN preparation.
+
+    This inference op expects 2048 BF16 QKV rows with 16 heads of width 128
+    per projection. The first num_decodes sequences have one token each.
+    For the remaining rows return normalized Q/K, V and FP32 gate and beta.
+    Decode rows are returned first, in packed QKV layout.
+
+    Trusted scheduler metadata stays on device. Offsets must increase strictly
+    from 0 to 2048. Each sequence owns a distinct, valid, writable state page
+    disjoint from the inputs. Supply one (sequence, zero-based local chunk)
+    pair per eight tokens, including each partial tail, with no duplicates.
+    The caller must guarantee these values, including exclusive state access.
+
+    Unsupported shapes or layouts return None without touching state. Success
+    writes three history rows per sequence to state. Do not retry after launch.
+    """
+    args = (
+        x,
+        weight,
+        state,
+        cu_seqlens,
+        state_indices,
+        has_history,
+        chunk_seq,
+        chunk_idx,
+        a,
+        b,
+        a_log,
+        dt_bias,
+    )
+    if not all(torch.is_tensor(t) for t in args) or not x.is_cuda:
+        return None
+    batch = state_indices.numel()
+    chunks = chunk_seq.numel()
+    if not (
+        3 <= batch <= 10
+        and type(num_decodes) is int
+        and 0 < num_decodes < batch
+        and all(t.device == x.device and t.layout == torch.strided for t in args)
+        and x.shape == (2048, 6144)
+        and x.stride() == (8192, 1)
+        and weight.shape == (6144, 4)
+        and weight.is_contiguous()
+        and state.ndim == 3
+        and state.shape[1:] == (6144, 3)
+        and state.stride() == (589824, 1, 6144)
+        and state.size(0) >= batch
+        and state.size(0) * 589824 * 2 < 2**31
+        and all(t.data_ptr() % 8 == 0 for t in (x, weight, state))
+        and a.shape == b.shape == (2048, 16)
+        and a.stride() == b.stride() == (32, 1)
+        and a_log.shape == dt_bias.shape == (16,)
+        and a_log.is_contiguous()
+        and dt_bias.is_contiguous()
+        and a_log.dtype == torch.float32
+        and all(t.dtype == torch.bfloat16 for t in (x, weight, state, a, b, dt_bias))
+        and state_indices.shape == has_history.shape == (batch,)
+        and has_history.dtype == torch.bool
+        and has_history.is_contiguous()
+        and cu_seqlens.shape == (batch + 1,)
+        and 256 <= chunks <= 256 + batch - 1
+        and chunk_seq.shape == chunk_idx.shape == (chunks,)
+        and all(
+            t.dtype == torch.int32 and t.is_contiguous()
+            for t in (cu_seqlens, state_indices, chunk_seq, chunk_idx)
+        )
+        # Check the tensor's device on hosts with multiple GPU architectures.
+        and getattr(
+            torch.cuda.get_device_properties(x.device), "gcnArchName", ""
+        ).split(":")[0]
+        == "gfx1201"
+    ):
+        return None
+    with torch.cuda.device(x.device):
+        n = 2048 - num_decodes
+        outputs = (
+            x.new_empty((num_decodes, 6144)),
+            *(x.new_empty((n, 16, 128)) for _ in range(3)),
+            a_log.new_empty((n, 16)),
+            a_log.new_empty((n, 16)),
+        )
+        _run_compiled(
+            _build_conv(x.device),
+            *(ptr_arg(t) for t in (*args, *outputs)),
+            chunks,
+            num_decodes,
+            torch.cuda.current_stream(x.device),
+        )
+    return outputs
