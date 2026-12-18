@@ -289,7 +289,7 @@ def test_flydsl_paged_attention_gfx11_gate():
     unit descales, refuses what the kernels have no code for, and names it."""
     q, k_cache, v_cache, cu, sk, bt = _make([(16, 64)], 8, 2, 128, 16, torch.bfloat16)
     out = torch.empty_like(q)
-    why = lambda **kw: pa.gfx11_paged_unsupported_reason(  # noqa: E731
+    why = lambda **kw: pa.gfx11_paged_unsupported_reason(
         kw.get("q", q),
         kw.get("k", k_cache),
         kw.get("v", v_cache),
@@ -309,7 +309,7 @@ def test_flydsl_paged_attention_gfx11_gate():
         kw.get("oscale", None),
         kw.get("scale", None),
     )
-    ok = lambda **kw: why(**kw) is None  # noqa: E731
+    ok = lambda **kw: why(**kw) is None
     assert ok()
     assert ok(scale=128**-0.5) and ok(scale=pa._MIN_SOFTMAX_SCALE)
     assert not ok(scale=pa._MIN_SOFTMAX_SCALE / 100)
@@ -361,6 +361,34 @@ def test_flydsl_paged_attention_gfx11_gate():
         )
     k20 = torch.randn(k_cache.shape[0], 20, 2, 128, device="cuda", dtype=torch.bfloat16)
     assert not ok(k=k20, v=k20)
+
+
+@pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
+@pytest.mark.parametrize(
+    "queries",
+    [
+        [1, 1, 1, 1, 127, 1917],
+        [2043, 1, 1, 1, 1, 1],
+        [1, 128, 1, 1787, 1, 129, 1],
+        [1, 4, 5, 127, 128, 129, 630, 1024],
+        [1, 4, 5, 127, 128, 129, 631, 1023],
+        [1] * 8 + [2040],
+    ],
+)
+def test_gfx1201_prefill_query_grid(queries, monkeypatch):
+    # Exercise the first, middle and last large query, tile boundaries,
+    # the split-KV threshold, and the rectangular-grid fallbacks.
+    routes = []
+    original = pa._prefill_kernel
+
+    def record(*args, **kwargs):
+        routes.append(kwargs.get("packed_grid", False))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pa, "_prefill_kernel", record)
+    seq_lens = [(n, n + 577) for n in queries]
+    _check(seq_lens, 8, 2, 256, 576, torch.bfloat16, "interleaved", (1.0, 1.0))
+    assert routes == [len(queries) <= 8 and max(queries) >= 1024]
 
 
 @pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
@@ -424,8 +452,22 @@ def run_gfx1201_paged_optest(batch, query_len, kv_len):
 
     def run():
         return pa.flydsl_unified_attention(
-            q, k, v, out, cu, query_len, sk, kv_len, scale, True,
-            (-1, -1), bt, 0, None, None, None,
+            q,
+            k,
+            v,
+            out,
+            cu,
+            query_len,
+            sk,
+            kv_len,
+            scale,
+            True,
+            (-1, -1),
+            bt,
+            0,
+            None,
+            None,
+            None,
         )
 
     pairs = sum(n * kv - n * (n - 1) // 2 for n, kv in lens)

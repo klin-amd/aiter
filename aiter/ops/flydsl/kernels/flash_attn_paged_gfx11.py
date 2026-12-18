@@ -89,6 +89,7 @@ def build_flash_attn_paged_module_gfx11(
     fast_fp_math=True,
     unsafe_fp_math=True,
     rdna4=False,
+    packed_grid=False,
 ):
     """Build the gfx11 paged-KV forward and return its launcher.
 
@@ -312,11 +313,7 @@ def build_flash_attn_paged_module_gfx11(
             )
 
         tid = fx.thread_idx.x
-        # Sequence slowest (grid z): consecutive blocks then work on the same
-        # tokens of one sequence (several heads of the same rows share cache
-        # lines).
         lin = fx.block_idx.x
-        bat = fx.block_idx.z
 
         # This sequence's query range and key count, as scalar (SMEM) loads: the
         # lengths stay in SGPRs, so loop bounds and descriptors are uniform. The
@@ -328,6 +325,22 @@ def build_flash_attn_paged_module_gfx11(
             return fx.Int32(
                 buffer_ops.buffer_load(rsrc, fx.Int32(idx), vec_width=1, is_scalar=True)
             )
+
+        if const_expr(packed_grid):
+            # Sequence i owns tiles starting at floor(cu[i] / BLOCK_M) + i.
+            # Consecutive starts differ by at least ceil(seq_q / BLOCK_M),
+            # with at most one extra tile. No host read of cu_seqlens is needed.
+            tile = lin // H
+            bat = fx.Int32(0)
+            local_tile = tile
+            for slot in range_constexpr(1, 8):
+                q0 = table_scalar(CU_Q, fx.Int32(slot), fx.Int32(batch_size) + 1)
+                prefix = q0 // BLOCK_M + slot
+                owns = (tile >= prefix) & (batch_size > slot)
+                bat = owns.select(fx.Int32(slot), bat)
+                local_tile = owns.select(tile - prefix, local_tile)
+        else:
+            bat = fx.block_idx.z
 
         q_start = table_scalar(CU_Q, bat, fx.Int32(batch_size) + 1)
         q_end = table_scalar(CU_Q, bat + 1, fx.Int32(batch_size) + 1)
@@ -348,13 +361,15 @@ def build_flash_attn_paged_module_gfx11(
         # of the grid.
         def _body():
             n_qblk = (seq_q + (BLOCK_M - 1)) // BLOCK_M
-            # Linear block id -> (head, qblk), HEAD_GROUP heads fastest (see the
-            # varlen kernel). The grid is sized for n_qblk_max query blocks.
-            per_group = n_qblk_max * HEAD_GROUP
-            grp = lin // per_group
-            rem = lin - grp * per_group
-            head = grp * HEAD_GROUP + rem % HEAD_GROUP
-            qblk = rem // HEAD_GROUP
+            if const_expr(packed_grid):
+                head = lin % H
+                qblk = local_tile
+            else:
+                per_group = n_qblk_max * HEAD_GROUP
+                grp = lin // per_group
+                rem = lin - grp * per_group
+                head = grp * HEAD_GROUP + rem % HEAD_GROUP
+                qblk = rem // HEAD_GROUP
             wave = tid // WAVE_SIZE
             lane = tid % WAVE_SIZE
             l16 = lane % 16
@@ -958,8 +973,12 @@ def build_flash_attn_paged_module_gfx11(
                         unit_elems=8,
                     )
 
-        if seq_q > 0:
-            _body()
+        if const_expr(packed_grid):
+            if seq_q > local_tile * BLOCK_M:
+                _body()
+        else:
+            if seq_q > 0:
+                _body()
 
     @flyc.jit
     def launch_flash_attn_paged(
@@ -973,15 +992,19 @@ def build_flash_attn_paged_module_gfx11(
         K_DESC: fx.Pointer,
         V_DESC: fx.Pointer,
         batch_size: fx.Int32,
-        max_seqlen_q: fx.Int32,
+        grid_rows: fx.Int32,
         bt_stride: fx.Int32,
         q_small: fx.Int32,
         stream: fx.Stream = fx.Stream(  # noqa: B008  framework idiom: default is evaluated once at import on purpose
             None
         ),
     ):
-        # The grid covers the longest sequence.
-        n_qblk = (max_seqlen_q + (BLOCK_M - 1)) // BLOCK_M
+        if const_expr(packed_grid):
+            n_qblk = grid_rows // BLOCK_M + batch_size
+            grid_z = 1
+        else:
+            n_qblk = (grid_rows + (BLOCK_M - 1)) // BLOCK_M
+            grid_z = batch_size
         flash_attn_paged_kernel(
             Q,
             K,
@@ -1003,7 +1026,7 @@ def build_flash_attn_paged_module_gfx11(
                     else None
                 ),
             },
-        ).launch(grid=(n_qblk * H, 1, batch_size), block=(THREADS, 1, 1), stream=stream)
+        ).launch(grid=(n_qblk * H, 1, grid_z), block=(THREADS, 1, 1), stream=stream)
 
     launch_flash_attn_paged.compile_hints = {
         "fast_fp_math": fast_fp_math,
@@ -1027,6 +1050,8 @@ def build_flash_attn_paged_module_gfx11(
     ):
         """q_small: sequences with at most this many queries are skipped (left
         to the split-KV decode kernel); 0 handles every sequence here."""
+        if packed_grid and not (rdna4 and 1 <= batch_size <= 8):
+            raise ValueError("Packed query grid requires RDNA4 and at most 8 sequences")
         _run_compiled(
             launch_flash_attn_paged,
             ptr_arg(Q),
@@ -1040,7 +1065,7 @@ def build_flash_attn_paged_module_gfx11(
             ptr_arg(k_descale, fx.Float32),
             ptr_arg(v_descale, fx.Float32),
             batch_size,
-            max_seqlen_q,
+            int(Q.shape[0]) if packed_grid else max_seqlen_q,
             block_table.stride(0),
             int(q_small),
             fx.Stream(None) if stream is None else stream,
