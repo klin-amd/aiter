@@ -15,12 +15,18 @@ from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
 @lru_cache(maxsize=16)
-def build_projection(device, gate):
-    """Cache by GPU and epilogue. The row count is a runtime argument."""
-    # Four wave32 waves per workgroup. Gate/Up uses a 64 x 256 tile
-    # (128 output columns). Vision uses a 128 x 128 tile.
-    r, c, sk, group, pad = 4, 4, 2, 8, 8
-    wm, wn = (1, 4) if gate else (2, 2)
+def build_projection(device, gate, small=False):
+    """Cache by GPU, epilogue and tile. The row count is a runtime argument."""
+    # Short vision inputs use 96 x 128 blocks to expose more parallelism.
+    # Larger ones use eight waves to cover 128 x 256 elements per block.
+    large_vision = not gate and not small
+    group, pad = 8, 8
+    if large_vision:
+        r, c, wm, wn, sk = 8, 2, 1, 8, 1
+    elif gate:
+        r, c, wm, wn, sk = 4, 4, 1, 4, 2
+    else:
+        r, c, wm, wn, sk = 6, 2, 1, 4, 2
     N, K = (12288, 2048) if gate else (4096, 1024)
     out_dim = N // 2 if gate else N
     bm, bn, bk = r * wm * 16, c * wn * 16, 16 * sk
@@ -29,7 +35,6 @@ def build_projection(device, gate):
     nr = bm * bk // (nt * 8)
     loops = K // bk
     stride = bk + pad
-    # Double-buffered BF16 LDS uses 10,240 bytes (text) or 20,480 bytes (vision).
     sz = bm * stride
     dtype = fx.BFloat16
     fp = fx.Float32
@@ -130,8 +135,12 @@ def build_projection(device, gate):
                     for i in range_constexpr(r)
                 ]
                 for index in range_constexpr(r * c):
-                    i = index // c
-                    j = index % c
+                    if const_expr(not large_vision):
+                        i = index // c
+                        j = index % c
+                    else:
+                        i = index % r
+                        j = index // r
                     acc[i * c + j] = mma(b[k * c + j], inputs[i], acc[i * c + j])
             return acc
 
@@ -143,11 +152,15 @@ def build_projection(device, gate):
             step = fx.Int32(it)
             nxt = step + 1
             buf = (step & 1) * sz
-            xr = load_x(nxt)
-            wr = load_w(nxt)
-            # Keep both global loads ahead of the WMMA loop. The workgroup
-            # barrier alone cannot constrain instruction scheduling.
-            fx.rocdl.sched_barrier(0)
+            if const_expr(not large_vision):
+                xr = load_x(nxt)
+                wr = load_w(nxt)
+                # Keep both loads ahead of the WMMA loop.
+                fx.rocdl.sched_barrier(0)
+            else:
+                # Let the scheduler interleave vision loads and WMMA.
+                wr = load_w(nxt)
+                xr = load_x(nxt)
             a = dot(
                 buf, state, [Vec(state[r * c + z]) for z in range_constexpr(sk * c)]
             )

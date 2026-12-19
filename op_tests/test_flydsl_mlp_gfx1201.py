@@ -26,7 +26,7 @@ def _supported():
 pytestmark = pytest.mark.skipif(not _supported(), reason="requires gfx1201")
 _CASES = {
     "text": (551, 643, 1024, 2047, 2048),
-    "vision": (256, 257, 8160, 29759, 29760),
+    "vision": (256, 257, 2048, 2049, 8160, 29759, 29760),
 }
 
 

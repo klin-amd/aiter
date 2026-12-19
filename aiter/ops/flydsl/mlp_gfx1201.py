@@ -39,7 +39,7 @@ def mlp_projection(x, packed, bias=None, table=None, *, out=None):
     """Return SiLU(gate) * up or GELU(FC1 + bias), or None for unsupported calls.
 
     Pass a 2D input and the result of pack_mlp_weight. Only vision uses
-    bias and the lookup table. Warm each operation before graph capture.
+    bias and the lookup table. Warm each tile before graph capture.
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim != 2:
         return None
@@ -94,7 +94,7 @@ def mlp_projection(x, packed, bias=None, table=None, *, out=None):
     ):
         return None
     with torch.cuda.device(x.device):
-        launch = build_projection(x.device, gate)
+        launch = build_projection(x.device, gate, not gate and rows <= 2048)
         if (
             torch.cuda.is_current_stream_capturing()
             and getattr(launch, "_cf", None) is None
