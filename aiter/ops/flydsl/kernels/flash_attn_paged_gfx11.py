@@ -90,6 +90,7 @@ def build_flash_attn_paged_module_gfx11(
     unsafe_fp_math=True,
     rdna4=False,
     packed_grid=False,
+    packed_slots=0,
 ):
     """Build the gfx11 paged-KV forward and return its launcher.
 
@@ -151,6 +152,9 @@ def build_flash_attn_paged_module_gfx11(
     if page_size <= 0 or page_size % 8 != 0:
         raise ValueError(f"page_size must be a positive multiple of 8, got {page_size}")
 
+    if packed_slots and not (rdna4 and packed_grid and packed_slots in (5, 8, 12)):
+        raise ValueError("Invalid gfx1201 packed grid specialization")
+    GRID_SLOTS = packed_slots or 8
     H = num_heads
     D = head_dim
     PAGE = int(page_size)
@@ -229,6 +233,8 @@ def build_flash_attn_paged_module_gfx11(
             f"exceeds {LDS_LIMIT_BYTES} B of LDS"
         )
     double_buffer = double_buffer and BUF * 4 + S_BYTES <= LDS_LIMIT_BYTES
+    # Keep other architectures and all unselected layouts on the old schedule.
+    PEEL_LAST_TILE = bool(packed_slots and double_buffer and causal and SCALAR_PAGES and DS == 1)
     NBUF = 2 if double_buffer else 1
     S_BASE = BUF * NBUF  # elem offset of the exchange slots (even)
 
@@ -333,7 +339,7 @@ def build_flash_attn_paged_module_gfx11(
             tile = lin // H
             bat = fx.Int32(0)
             local_tile = tile
-            for slot in range_constexpr(1, 8):
+            for slot in range_constexpr(1, GRID_SLOTS):
                 q0 = table_scalar(CU_Q, fx.Int32(slot), fx.Int32(batch_size) + 1)
                 prefix = q0 // BLOCK_M + slot
                 owns = (tile >= prefix) & (batch_size > slot)
@@ -765,19 +771,23 @@ def build_flash_attn_paged_module_gfx11(
                 if const_expr(double_buffer):
                     cur = (j32 & 1) * BUF
 
-                nxt = j32 + 1
-                nxt = (nxt < n_tiles).select(nxt, j32)
                 carry = []
-                if const_expr(SCALAR_PAGES):
-                    # state: the block ids of tile j + 1, whose loads go out now;
-                    # fetch those of tile j + 2 for the next iteration.
-                    blks = [fx.Int32(state[2 + NDW + i]) for i in range_constexpr(NP)]
-                    next_regs = gload_tile(nxt, blks)
-                    nxt2 = j32 + 2
-                    nxt2 = (nxt2 < n_tiles).select(nxt2, nxt)
-                    carry = tile_blocks(nxt2)
+                if const_expr(PEEL_LAST_TILE and mask_tail):
+                    if const_expr(SCALAR_PAGES):
+                        carry = [fx.Int32(state[2 + NDW + i]) for i in range_constexpr(NP)]
                 else:
-                    next_regs = gload_tile(nxt)
+                    nxt = j32 + 1
+                    nxt = (nxt < n_tiles).select(nxt, j32)
+                    if const_expr(SCALAR_PAGES):
+                        # state: the block ids of tile j + 1, whose loads go out now;
+                        # fetch those of tile j + 2 for the next iteration.
+                        blks = [fx.Int32(state[2 + NDW + i]) for i in range_constexpr(NP)]
+                        next_regs = gload_tile(nxt, blks)
+                        nxt2 = j32 + 2
+                        nxt2 = (nxt2 < n_tiles).select(nxt2, nxt)
+                        carry = tile_blocks(nxt2)
+                    else:
+                        next_regs = gload_tile(nxt)
                 if const_expr(q_reload):
                     qv = load_q()  # L0 / L1 hits: the rows were read last tile
                 else:
@@ -810,6 +820,10 @@ def build_flash_attn_paged_module_gfx11(
                 if const_expr(DS > 1):
                     s_accs = exchange_s(s_accs)
 
+                # Every wave passed the prior barrier. Stage the next KV block
+                # in the alternate buffer while the current block is in use.
+                if const_expr(PEEL_LAST_TILE and not mask_tail):
+                    store_tile(next_regs, BUF - cur)
                 s_vals = []
                 for kb in range_constexpr(NK):
                     acc = Vec(s_accs[kb])
@@ -898,15 +912,15 @@ def build_flash_attn_paged_module_gfx11(
                     o_step,
                 )
 
-                if const_expr(double_buffer):
-                    # The other buffer was last read in iteration j-1 and every wave has
-                    # passed that iteration's barrier, so it is free to overwrite now.
-                    store_tile(next_regs, BUF - cur)
-                    _lds_barrier()
-                else:
-                    _lds_barrier()
-                    store_tile(next_regs, 0)
-                    _lds_barrier()
+                if const_expr(not PEEL_LAST_TILE or not mask_tail):
+                    if const_expr(double_buffer):
+                        if const_expr(not PEEL_LAST_TILE):
+                            store_tile(next_regs, BUF - cur)
+                        _lds_barrier()
+                    else:
+                        _lds_barrier()
+                        store_tile(next_regs, 0)
+                        _lds_barrier()
 
                 return [m_new, l_new] + o_acc + carry
 
@@ -914,7 +928,12 @@ def build_flash_attn_paged_module_gfx11(
             # tiles walked here reach it (causal rows may stop earlier). The tiles
             # before it run without the tail mask; the partial one gets it.
             partial = ((seq_kv % BLOCK_N) > 0).select(fx.Int32(1), fx.Int32(0))
-            n_full = n_tiles - (n_tiles == n_kv_tiles).select(partial, fx.Int32(0))
+            if const_expr(PEEL_LAST_TILE):
+                # Peel one tile even for full pages. No subsequent consumer
+                # needs its prefetch or the post-store workgroup barrier.
+                n_full = (n_tiles > 0).select(n_tiles - 1, fx.Int32(0))
+            else:
+                n_full = n_tiles - (n_tiles == n_kv_tiles).select(partial, fx.Int32(0))
 
             for j, state in range(0, n_full, 1, init=init):
                 results = yield tile_step(fx.Int32(j), state, False)
@@ -1050,8 +1069,8 @@ def build_flash_attn_paged_module_gfx11(
     ):
         """q_small: sequences with at most this many queries are skipped (left
         to the split-KV decode kernel); 0 handles every sequence here."""
-        if packed_grid and not (rdna4 and 1 <= batch_size <= 8):
-            raise ValueError("Packed query grid requires RDNA4 and at most 8 sequences")
+        if packed_grid and not (rdna4 and 1 <= batch_size <= GRID_SLOTS):
+            raise ValueError("Batch exceeds the RDNA4 packed grid capacity")
         _run_compiled(
             launch_flash_attn_paged,
             ptr_arg(Q),

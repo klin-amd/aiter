@@ -367,12 +367,19 @@ def test_flydsl_paged_attention_gfx11_gate():
 @pytest.mark.parametrize(
     "queries",
     [
+        [1024, 1024],
+        [1, 2046, 1],
+        [1, 127, 128, 1792],
+        [2044, 1, 1, 1, 1],
         [1, 1, 1, 1, 127, 1917],
         [2043, 1, 1, 1, 1, 1],
         [1, 128, 1, 1787, 1, 129, 1],
         [1, 4, 5, 127, 128, 129, 630, 1024],
         [1, 4, 5, 127, 128, 129, 631, 1023],
         [1] * 8 + [2040],
+        [1] * 9 + [2039],
+        [1] * 10 + [2038],
+        [1, 2046],
     ],
 )
 def test_gfx1201_prefill_query_grid(queries, monkeypatch):
@@ -382,13 +389,16 @@ def test_gfx1201_prefill_query_grid(queries, monkeypatch):
     original = pa._prefill_kernel
 
     def record(*args, **kwargs):
-        routes.append(kwargs.get("packed_grid", False))
+        routes.append((kwargs["packed_grid"], kwargs["packed_slots"]))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(pa, "_prefill_kernel", record)
     seq_lens = [(n, n + 577) for n in queries]
     _check(seq_lens, 8, 2, 256, 576, torch.bfloat16, "interleaved", (1.0, 1.0))
-    assert routes == [len(queries) <= 8 and max(queries) >= 1024]
+    batch = len(queries)
+    packed = 2 <= batch <= 10 and sum(queries) == 2048 and max(queries) >= 1024
+    slots = 5 if batch <= 5 else 8 if batch <= 8 else 12
+    assert routes == [(packed, slots if packed else 0)]
 
 
 @pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
