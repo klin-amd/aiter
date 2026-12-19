@@ -8,40 +8,86 @@ from functools import lru_cache
 import flydsl.expr as fx
 import torch
 
+from .kernels.fmha_gfx1201 import shared_kv
 from .kernels.fmha_gfx1201.flash_attn_varlen_qkv_rope import build_varlen_qkv_rope
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 
-def _rope_config(length, batch, total):
-    # (waves, transposed V rows per lane, consecutive heads per group).
-    if batch == 3 and total == batch * length:
-        if 576 < length <= 1024:
-            return 16, 2, 1
-        if 1024 < length <= 1536:
-            return 12, 2, 1
-        if 1536 < length <= 4608:
-            return 16, 2, 16
-        if 4608 < length <= 6144:
-            return 16, 2, 8
-    if batch == 6 and total != batch * length:
-        if length <= 256:
-            return 16, 2, 2
-        if 1024 < length <= 1536:
-            return 16, 2, 16
+def _shared_config(length, batch, total):
+    """Return (waves, heads per group, layout) or use the direct RoPE kernel."""
+    # Bound the staging allocation for large packs.
+    if total > 32768:
+        return None
+    if batch == 1:
+        if length == 8160:
+            return 8, 16, "wide"
+        if 6144 < length < 8160:
+            return 16, 16, "standard"
+        if 2048 < length <= 3072:
+            return 8, 4, "standard"
+    if batch == 9:
         if 1536 < length <= 2048:
-            return 12, 2, 16
-        if 2048 < length <= 4608:
-            return 12, 2, 8
-        if 4608 < length <= 6144:
-            return 16, 2, 8
+            return 8, 16, "standard"
+        if 2048 < length <= 3072:
+            return 16, 16, "standard"
+    if batch not in (3, 6):
+        return None
+    if length > 1024:
+        # Use 64-key tiles for long packs. Only the exact maximum and
+        # total together can establish uniform lengths without a GPU read.
+        if batch == 6:
+            return 8, 8, "long_first"
+        if total == 3 * length:
+            if length == 8160:
+                return 8, 16, "fixed_8160"
+            if 2432 < length <= 2560 or 2944 < length <= 3072:
+                return 8, 2, "uniform"
+            tail = length % 64
+            if length <= 4096 and tail:
+                return 8, 16, ("short_tail" if tail <= 32 else "full_tail")
+        return 8, 16, "wide"
+    if length <= 576:
+        return None
+    # Sparse BS6 packs spend more time staging KV than dense packs.
+    if 640 < length <= 768 or 896 < length <= 960:
+        if batch == 6 and 4 * total <= 18 * length:
+            return None
+        if batch == 3:
+            return (16, 8, "standard") if length > 896 else None
+    if batch == 3 and length > 960:
+        return 16, 1, "standard"
+    return 8, 16, "standard"
+
+
+def _rope_config(length, batch, total):
+    # Waves, transposed V rows per lane, heads per group and optional tail flag.
+    if batch == 1 and 256 < length <= 1024:
+        return 8, 2, 1
+    if batch == 3 and length <= 1024:
+        if 128 < length <= 192:
+            return 12, 2, 16, True
+        if length <= 256:
+            return 16, 2, 4
+        if length <= 320:
+            return 10, 2, 16
+        if 384 < length <= 512:
+            return 8, 2, 16
+        return 12, 2, 16
+    if batch == 6 and length <= 1024:
+        if length <= 256 and total != batch * length:
+            return 16, 2, 2
+        if 256 < length <= 320 and 4 * total > 18 * length:
+            return 10, 2, 16
+        if (384 < length <= 448 and 4 * total > 18 * length) or 448 < length <= 512:
+            return 16, 2, 16
+        return 12, 2, 16
+    if batch == 9 and length <= 1024:
+        return (16, 2, 16) if length <= 256 else (12, 2, 16)
+    if batch == 6 and 4608 < length <= 6144 and total != batch * length:
+        return 16, 2, 8
     # For uniform packs, 12 waves cover 192 rows. Avoid an extra block
     # just past 576 and 960 rows on the multi-image paths.
     if total == batch * length:
-        if batch == 1:
-            if 256 < length <= 576 or 768 < length <= 960:
-                return 12, 2, 4
-            if 2048 < length <= 2880:
-                return 12, 2, 16
         if batch in (8, 16) and 512 < length <= 576:
             return 12, 2, 4
         if batch == 8 and 896 < length <= 1024:
@@ -113,18 +159,13 @@ def flash_attn_varlen_qkv_rope_fwd_gfx1201(
     ):
         return None
     with torch.cuda.device(qkv.device):
-        q, k, v = qkv.view(total, 3, 16, 64).unbind(1)
         if out is None:
             out = qkv.new_empty(shape)
-        if (
-            batch in (3, 6)
-            and total <= 32768
-            and (256 < max_seqlen <= 1024 or 2048 < max_seqlen <= 8160)
-        ):
-            from .kernels.fmha_gfx1201 import shared_kv
-
-            return shared_kv.run(qkv, cos, sin, cu_seqlens, max_seqlen, out)
+        shared = _shared_config(max_seqlen, batch, total)
+        if shared is not None:
+            return shared_kv.run(qkv, cos, sin, cu_seqlens, max_seqlen, out, *shared)
         config = _rope_config(max_seqlen, batch, total)
+        q, k, v = qkv.view(total, 3, 16, 64).unbind(1)
         launch = _rope_kernel(qkv.device, config)
         _run_compiled(
             launch,
