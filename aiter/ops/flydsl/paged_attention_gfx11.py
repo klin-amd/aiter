@@ -97,6 +97,7 @@ def _prefill_kernel(
     v_strides,
     descale,
     packed_grid=False,
+    packed_slots=0,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_paged_module_gfx11(
@@ -124,6 +125,7 @@ def _prefill_kernel(
         v_strides=v_strides,
         descale=descale,
         packed_grid=packed_grid,
+        packed_slots=packed_slots,
     )
 
 
@@ -543,6 +545,18 @@ def flydsl_unified_attention_gfx11(
         num_waves, block_n, vt_rows, pds, dbuf, pqr, wpe, lay, head_group = (
             _prefill_tile(arch, max_q, max_k, H, D, batch, total_q)
         )
+        # Only gfx1201 with the measured paged BF16 layout. The grid reads
+        # cumulative query offsets on the GPU, including mixed decode rows.
+        use_grid = (
+            arch == "gfx1201"
+            and (H, HKV, D, page) == (8, 2, 256, 576)
+            and q.dtype == torch.bfloat16
+            and 2 <= batch <= 10
+            and total_q == 2048
+            and max_q >= 1024
+        )
+        # Unroll only the prefix scan needed by this batch bucket.
+        slots_per_grid = 5 if batch <= 5 else 8 if batch <= 8 else 12
         exe = _prefill_kernel(
             dev,
             H,
@@ -575,14 +589,8 @@ def flydsl_unified_attention_gfx11(
             k_strides,
             v_strides,
             has_desc,
-            packed_grid=(
-                arch == "gfx1201"
-                and (H, HKV, D, page) == (8, 2, 256, 576)
-                and q.dtype == torch.bfloat16
-                and 6 <= batch <= 8
-                and total_q == 2048
-                and max_q >= 1024
-            ),
+            packed_grid=use_grid,
+            packed_slots=slots_per_grid if use_grid else 0,
         )
         exe(
             q,
