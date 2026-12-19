@@ -8,8 +8,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr, const_expr
 from flydsl.expr.typing import Vector as Vec
-from aiter.ops.flydsl.kernels.kernels_common import LOG2E
-from aiter.ops.flydsl.kernels.tensor_shim import (
+from ..kernels_common import LOG2E
+from ..tensor_shim import (
     _run_compiled,
     ptr_arg,
     buf_base_i64,
@@ -19,8 +19,11 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 )
 
 
+_UNIFORM_LAYOUTS = ("uniform", "short_tail", "full_tail", "fixed_8160")
+
+
 @lru_cache(maxsize=4)
-def build_pack(device):
+def build_pack(device, wide, uniform):
     elem = fx.BFloat16
     fp = fx.Float32
 
@@ -30,17 +33,31 @@ def build_pack(device):
 
     @flyc.kernel(known_block_size=[128, 1, 1])
     def stage_kv(
-        X: fx.Pointer, C: fx.Pointer, S: fx.Pointer, CU: fx.Pointer, Y: fx.Pointer
+        X: fx.Pointer,
+        C: fx.Pointer,
+        S: fx.Pointer,
+        CU: fx.Pointer,
+        Y: fx.Pointer,
+        mx: fx.Int32,
     ):
         tid = fx.thread_idx.x
         head = fx.block_idx.x % 16
         tile = fx.block_idx.x // 16
         bat = fx.block_idx.z
-        cu = ptr_buf_tensor(CU, elem=fx.Int32)
-        start = fx.Int32(buf_copy_load(cu, bat))
-        length = fx.Int32(buf_copy_load(cu, bat + 1)) - start
-        # ceil(start / 32) alone can alias the last tile of another sequence.
-        base = ((start + bat * 31) // 32 + tile) * 65536 + head * 4096
+        if const_expr(uniform):
+            length = mx
+            start = bat * length
+            base = ((bat * 16 + head) * ((length + 31) // 32) + tile) * 4096
+        else:
+            cu = ptr_buf_tensor(CU, elem=fx.Int32)
+            start = fx.Int32(buf_copy_load(cu, bat))
+            length = fx.Int32(buf_copy_load(cu, bat + 1)) - start
+            # Reserve up to 31 rows of padding per preceding sequence.
+            begin = (start + bat * 31) // 32
+            if const_expr(wide):
+                base = begin * 65536 + (head * ((length + 31) // 32) + tile) * 4096
+            else:
+                base = (begin + tile) * 65536 + head * 4096
         cap = (tile * 32 < length).select(fx.Int64(8192), fx.Int64(0))
         base = (tile * 32 < length).select(base, fx.Int32(0))
         y = ptr_buf_tensor(
@@ -121,19 +138,20 @@ def build_pack(device):
         mx: fx.Int32,
         stream: fx.Stream,
     ):
-        stage_kv(X, C, S, CU, Y).launch(
+        stage_kv(X, C, S, CU, Y, mx).launch(
             grid=(((mx + 31) // 32) * 16, 1, batch), block=(128, 1, 1), stream=stream
         )
 
     return launch
 
 
-def stage(x, c, s, cu, mx):
+def stage(x, c, s, cu, mx, layout):
     batch = cu.numel() - 1
-    capacity = (x.shape[0] + batch * 31) // 32
+    uniform = layout in _UNIFORM_LAYOUTS
+    capacity = batch * ((mx + 31) // 32) if uniform else (x.shape[0] + batch * 31) // 32
     y = x.new_empty((capacity, 16, 4096))
     _run_compiled(
-        build_pack(x.device),
+        build_pack(x.device, layout != "standard", uniform),
         ptr_arg(x),
         ptr_arg(c),
         ptr_arg(s),
@@ -147,7 +165,7 @@ def stage(x, c, s, cu, mx):
 
 
 @lru_cache(maxsize=16)
-def build_attn(device, num_waves, head_group):
+def build_attn(device, num_waves, head_group, layout):
     H, D = 16, 64
     HALF = D // 2
     TOK = H * D
@@ -155,10 +173,19 @@ def build_attn(device, num_waves, head_group):
     WAVE_SIZE = 32
     THREADS = WAVE_SIZE * num_waves
     BLOCK_M = 16 * num_waves
-    BLOCK_N = 32
+    WIDE = layout != "standard"
+    LONG_FIRST = layout == "long_first"
+    UNIFORM = layout in _UNIFORM_LAYOUTS
+    FIXED = layout == "fixed_8160"
+    SHORT_TAIL = layout == "short_tail"
+    FULL_TAIL = layout == "full_tail"
+    EARLY_STORE = SHORT_TAIL or FULL_TAIL
+    PEEL = EARLY_STORE or FIXED
+    BLOCK_N = 64 if WIDE else 32
     ND, NK = D // 16, BLOCK_N // 16
     assert num_waves in (8, 16)
     # Two alternating LDS buffers, padded by one vector per row.
+    # With 64 keys this uses 2 * (64 * 72 + 64 * 72) * 2 = 36,864 bytes.
     K_ROW = D + 8
     V_ROW = BLOCK_N + 8
     K_SIZE = BLOCK_N * K_ROW
@@ -195,6 +222,7 @@ def build_attn(device, num_waves, head_group):
         SIN: fx.Pointer,
         batch_size: fx.Int32,
         n_qblk_max: fx.Int32,
+        max_length: fx.Int32,
     ):
         lds_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
@@ -207,22 +235,43 @@ def build_attn(device, num_waves, head_group):
         tid = fx.thread_idx.x
         lin = fx.block_idx.x
         bat = fx.block_idx.z
-        cu = ptr_buf_tensor(
-            CU, elem=fx.Int32, num_records_bytes=(fx.Int64(batch_size) + 1) * 4
-        )
-        start = fx.Int32(buf_copy_load(cu, bat))
-        seq_kv = fx.Int32(buf_copy_load(cu, bat + 1)) - start
-        n_qblk = (seq_kv + BLOCK_M - 1) // BLOCK_M
-        per_group = n_qblk_max * head_group
-        grp = lin // per_group
-        rem = lin - grp * per_group
-        head = grp * head_group + rem % head_group
-        qblk = rem // head_group
+        if const_expr(UNIFORM):
+            if const_expr(FIXED):
+                seq_kv = fx.Int32(8160)
+            else:
+                seq_kv = max_length
+            start = bat * seq_kv
+        else:
+            cu = ptr_buf_tensor(
+                CU, elem=fx.Int32, num_records_bytes=(fx.Int64(batch_size) + 1) * 4
+            )
+            if const_expr(LONG_FIRST):
+                # Reorder the six workgroups along Z without moving output rows.
+                mid = fx.Int32(buf_copy_load(cu, 3))
+                end = fx.Int32(buf_copy_load(cu, 6))
+                bat = (mid * 2 < end).select(5 - bat, bat)
+            start = fx.Int32(buf_copy_load(cu, bat))
+            seq_kv = fx.Int32(buf_copy_load(cu, bat + 1)) - start
+            n_qblk = (seq_kv + BLOCK_M - 1) // BLOCK_M
+        if const_expr(head_group == H):
+            head = lin % H
+            qblk = lin // H
+        else:
+            per_group = n_qblk_max * head_group
+            grp = lin // per_group
+            rem = lin - grp * per_group
+            head = grp * head_group + rem % head_group
+            qblk = rem // head_group
         wave = tid // WAVE_SIZE
         lane = tid % WAVE_SIZE
         l16 = lane % 16
         hh = lane // 16
-        n_tiles = (qblk < n_qblk).select((seq_kv + BLOCK_N - 1) // BLOCK_N, fx.Int32(0))
+        if const_expr(UNIFORM):
+            n_tiles = (seq_kv + BLOCK_N - 1) // BLOCK_N
+        else:
+            n_tiles = (qblk < n_qblk).select(
+                (seq_kv + BLOCK_N - 1) // BLOCK_N, fx.Int32(0)
+            )
 
         def seq_buf(ptr, stride, row):
             # Bound each descriptor to one sequence, excluding the gap after
@@ -238,7 +287,14 @@ def build_attn(device, num_waves, head_group):
             )
 
         q_buf = seq_buf(Q, PACKED, TOK)
-        kv_offset = ((start + bat * 31) // 32) * 65536 + head * 4096
+        if const_expr(UNIFORM):
+            kv_offset = (bat * H + head) * ((seq_kv + 31) // 32) * 4096
+        elif const_expr(WIDE):
+            kv_offset = ((start + bat * 31) // 32) * 65536 + head * (
+                (seq_kv + 31) // 32
+            ) * 4096
+        else:
+            kv_offset = ((start + bat * 31) // 32) * 65536 + head * 4096
         kv_base = (seq_kv > 0).select(kv_offset, fx.Int32(0))
         kv = ptr_buf_tensor(K, elem=elem, unit_elems=8, unit_stride=1)
         o_buf = seq_buf(O, TOK, TOK)
@@ -286,9 +342,20 @@ def build_attn(device, num_waves, head_group):
         # K and V^T share a tile, with one 128-bit copy per participating lane.
         def gload_tile(tile):
             regs = []
+            if const_expr(WIDE):
+                first = kv_base + tile * 8192
+                if const_expr(FULL_TAIL):
+                    second = first + 4096
+                else:
+                    # The last half may lack backing storage. Its scores are masked.
+                    second = (tile * 64 + 32 < seq_kv).select(first + 4096, first)
             for part in range_constexpr((512 + THREADS - 1) // THREADS):
                 idx = tid + part * THREADS
-                regs.append(Vec(g_load8(kv, kv_base + tile * 65536 + idx * 8)))
+                if const_expr(WIDE):
+                    regs.append(Vec(g_load8(kv, first + idx * 8)))
+                    regs.append(Vec(g_load8(kv, second + idx * 8)))
+                else:
+                    regs.append(Vec(g_load8(kv, kv_base + tile * 65536 + idx * 8)))
             return regs
 
         def store_tile(regs, bb):
@@ -297,7 +364,12 @@ def build_attn(device, num_waves, head_group):
                 ko = (idx // 8) * K_ROW + (idx % 8) * 8
                 vo = K_SIZE + ((idx - 256) // 4) * V_ROW + (idx % 4) * 8
                 off = bb + (idx < 256).select(ko, vo)
-                lds_view(off, 8).store(regs[part])
+                if const_expr(WIDE):
+                    off2 = bb + (idx < 256).select(ko + 32 * K_ROW, vo + 32)
+                    lds_view(off, 8).store(regs[2 * part])
+                    lds_view(off2, 8).store(regs[2 * part + 1])
+                else:
+                    lds_view(off, 8).store(regs[part])
 
         def pack2(a, b):
             # Pack two nonnegative softmax weights with a half-ULP bias.
@@ -323,25 +395,30 @@ def build_attn(device, num_waves, head_group):
             o_acc = [Vec(state[2 + i]) for i in range_constexpr(ND)]
             cur = (j32 & 1) * BUF
 
-            nxt = j32 + 1
-            nxt = (nxt < n_tiles).select(nxt, j32)
-            next_regs = gload_tile(nxt)
-            # Keep the prefetch at the top of the body; the machine scheduler would
-            # otherwise sink it next to its LDS store and lose the overlap.
-            fx.rocdl.sched_barrier(0)
+            if const_expr(not mask_tail):
+                nxt = j32 + 1
+                if const_expr(not PEEL):
+                    nxt = (nxt < n_tiles).select(nxt, j32)
+                next_regs = gload_tile(nxt)
+                # Keep the prefetch at the top of the body; the machine scheduler would
+                # otherwise sink it next to its LDS store and lose the overlap.
+                fx.rocdl.sched_barrier(0)
 
             # ---- S^T = K Q^T; c outer so consecutive WMMAs hit independent accs ----
             s_accs = [zero8 for _ in range_constexpr(NK)]
             for c in range_constexpr(ND):
                 for kb in range_constexpr(NK):
-                    a = Vec(
-                        lds_view(
-                            cur + (kb * 16 + l16) * K_ROW + 16 * c + hh * 8, 8
-                        ).load()
-                    )
-                    s_accs[kb] = _wmma(
-                        a, q_vecs[(c % (ND // 2)) * 2 + c // (ND // 2)], s_accs[kb]
-                    )
+                    if const_expr(not SHORT_TAIL or not mask_tail or kb < 2):
+                        a = Vec(
+                            lds_view(
+                                cur + (kb * 16 + l16) * K_ROW + 16 * c + hh * 8, 8
+                            ).load()
+                        )
+                        s_accs[kb] = _wmma(
+                            a, q_vecs[(c % (ND // 2)) * 2 + c // (ND // 2)], s_accs[kb]
+                        )
+            if const_expr(EARLY_STORE and not mask_tail):
+                store_tile(next_regs, BUF - cur)
 
             s_vals = []
             for kb in range_constexpr(NK):
@@ -357,18 +434,38 @@ def build_attn(device, num_waves, head_group):
                 s_vals.append(row)
 
             # ---- online softmax; m in raw S units, the scale folds into one fma ----
-            m_loc = s_vals[0][0]
-            for kb in range_constexpr(NK):
-                for si in range_constexpr(8):
-                    if const_expr(kb != 0 or si != 0):
-                        m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
+            if const_expr(WIDE):
+                # Reduce over four 16-key fragments without a serial max chain.
+                red = [
+                    s_vals[kb][si]
+                    for kb in range_constexpr(NK)
+                    for si in range_constexpr(8)
+                ]
+                r16 = [
+                    fx.maxnumf(red[2 * i], red[2 * i + 1]) for i in range_constexpr(16)
+                ]
+                r8 = [
+                    fx.maxnumf(r16[2 * i], r16[2 * i + 1]) for i in range_constexpr(8)
+                ]
+                r4 = [fx.maxnumf(r8[2 * i], r8[2 * i + 1]) for i in range_constexpr(4)]
+                r2 = [fx.maxnumf(r4[2 * i], r4[2 * i + 1]) for i in range_constexpr(2)]
+                m_loc = fx.maxnumf(r2[0], r2[1])
+            else:
+                m_loc = s_vals[0][0]
+                for kb in range_constexpr(NK):
+                    for si in range_constexpr(8):
+                        if const_expr(kb != 0 or si != 0):
+                            m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
             m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(16, WAVE_SIZE))
             if const_expr(not mask_tail):
                 m_loc = m_loc * SCALE_LOG2
             m_new = fx.maxnumf(m_old, m_loc)
             alpha = _exp2(m_old - m_new)
             neg_mc = fx.Float32(0.0) - m_new
-            partial_sum = fx.Float32(0.0)
+            if const_expr(WIDE):
+                sums = [fx.Float32(0.0) for i in range_constexpr(4)]
+            else:
+                partial_sum = fx.Float32(0.0)
             o_acc = [
                 Vec.from_elements(
                     [fx.Float32(o[si]) * alpha for si in range_constexpr(8)], fx.Float32
@@ -377,45 +474,64 @@ def build_attn(device, num_waves, head_group):
             ]
 
             for kb in range_constexpr(NK):
-                own = []
-                for si in range_constexpr(8):
-                    if const_expr(mask_tail):
-                        p = _exp2(s_vals[kb][si] - m_new)
-                    else:
-                        p = _exp2(
-                            fx.fma(s_vals[kb][si], fx.Float32(SCALE_LOG2), neg_mc)
+                if const_expr(not SHORT_TAIL or not mask_tail or kb < 2):
+                    own = []
+                    for si in range_constexpr(8):
+                        if const_expr(mask_tail):
+                            p = _exp2(s_vals[kb][si] - m_new)
+                        else:
+                            p = _exp2(
+                                fx.fma(s_vals[kb][si], fx.Float32(SCALE_LOG2), neg_mc)
+                            )
+                        if const_expr(WIDE):
+                            sums[si % 4] = sums[si % 4] + p
+                        else:
+                            partial_sum = partial_sum + p
+                        own.append(p)
+                    ownp = [
+                        pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
+                    ]
+                    p_vec = Vec.from_elements(ownp, fx.Int32).bitcast(elem)
+                    for dc in range_constexpr(ND):
+                        a = Vec(
+                            lds_view(
+                                cur
+                                + K_SIZE
+                                + (dc * 16 + l16) * V_ROW
+                                + kb * 16
+                                + hh * 8,
+                                8,
+                            ).load()
                         )
-                    partial_sum = partial_sum + p
-                    own.append(p)
-                ownp = [
-                    pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
-                ]
-                p_vec = Vec.from_elements(ownp, fx.Int32).bitcast(elem)
-                for dc in range_constexpr(ND):
-                    a = Vec(
-                        lds_view(
-                            cur + K_SIZE + (dc * 16 + l16) * V_ROW + kb * 16 + hh * 8, 8
-                        ).load()
-                    )
-                    o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
+                        o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
 
-            # The other buffer was last read in iteration j-1 and every wave has
-            # passed that iteration's barrier, so it is free to overwrite now.
-            store_tile(next_regs, BUF - cur)
-            fx.gpu.barrier()
+            # All waves must see the next tile before they consume it.
+            if const_expr(not mask_tail):
+                if const_expr(not EARLY_STORE):
+                    store_tile(next_regs, BUF - cur)
+                fx.gpu.barrier()
+            if const_expr(WIDE):
+                partial_sum = (sums[0] + sums[2]) + (sums[1] + sums[3])
             peer = partial_sum.shuffle_xor(16, WAVE_SIZE)
             l_new = fx.fma(l_old, alpha, peer) + partial_sum
             return [m_new, l_new] + o_acc
 
-        # Only a partial final key tile needs a mask.
-        partial = ((seq_kv % BLOCK_N) > 0).select(fx.Int32(1), fx.Int32(0))
-        n_full = n_tiles - (n_tiles > 0).select(partial, fx.Int32(0))
+        # Uniform tails always have a final block. Mixed packs may contain
+        # empty sequences or inactive query blocks.
+        if const_expr(PEEL):
+            n_full = n_tiles - 1
+        else:
+            partial = ((seq_kv % BLOCK_N) > 0).select(fx.Int32(1), fx.Int32(0))
+            n_full = n_tiles - (n_tiles > 0).select(partial, fx.Int32(0))
 
         for j, state in range(0, n_full, 1, init=init):
             results = yield tile_step(fx.Int32(j), state, False)
 
-        for j, state in range(n_full, n_tiles, 1, init=results):
-            results = yield tile_step(fx.Int32(j), state, True)
+        if const_expr(PEEL):
+            results = tile_step(n_full, results, True)
+        else:
+            for j, state in range(n_full, n_tiles, 1, init=results):
+                results = yield tile_step(fx.Int32(j), state, True)
 
         # ---- epilogue: O = O^T / l, 128-bit stores ----
         l_fin = fx.Float32(results[1])
@@ -454,6 +570,7 @@ def build_attn(device, num_waves, head_group):
             SIN,
             batch_size,
             n_qblk,
+            max_seqlen_q,
             value_attrs={"rocdl.waves_per_eu": 2},
         ).launch(grid=(n_qblk * H, 1, batch_size), block=(THREADS, 1, 1), stream=stream)
 
@@ -464,14 +581,12 @@ def build_attn(device, num_waves, head_group):
     return launch_attn_shared_kv
 
 
-def run(x, c, s, cu, mx, out):
+def run(x, c, s, cu, mx, out, waves, group, layout):
     """Called after the standard packed BF16 checks and inside the device scope."""
     batch = cu.numel() - 1
-    waves = 8 if mx <= 1024 else 16
-    group = 1 if batch == 3 and mx > 2048 else 16
-    kv = stage(x, c, s, cu, mx)
+    kv = stage(x, c, s, cu, mx, layout)
     _run_compiled(
-        build_attn(x.device, waves, group),
+        build_attn(x.device, waves, group, layout),
         ptr_arg(x),
         ptr_arg(kv),
         ptr_arg(out),

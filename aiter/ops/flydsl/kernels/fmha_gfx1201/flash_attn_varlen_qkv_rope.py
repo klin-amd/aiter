@@ -18,7 +18,7 @@ from ..kernels_common import LOG2E
 from ..tensor_shim import buf_base_i64, buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
-def build_varlen_qkv_rope(num_waves, vt_rows, head_group):
+def build_varlen_qkv_rope(num_waves, vt_rows, head_group, skip_tail_prefetch=False):
     H, D = 16, 64
     HALF = D // 2
     TOK = H * D
@@ -231,12 +231,13 @@ def build_varlen_qkv_rope(num_waves, vt_rows, head_group):
             o_acc = [Vec(state[2 + i]) for i in range_constexpr(ND)]
             cur = (j32 & 1) * BUF
 
-            nxt = j32 + 1
-            nxt = (nxt < n_tiles).select(nxt, j32)
-            next_regs = gload_tile(nxt)
-            # Keep the prefetch at the top of the body; the machine scheduler would
-            # otherwise sink it next to its LDS store and lose the overlap.
-            fx.rocdl.sched_barrier(0)
+            if const_expr(not skip_tail_prefetch or not mask_tail):
+                nxt = j32 + 1
+                nxt = (nxt < n_tiles).select(nxt, j32)
+                next_regs = gload_tile(nxt)
+                # Keep the prefetch at the top of the body; the machine scheduler would
+                # otherwise sink it next to its LDS store and lose the overlap.
+                fx.rocdl.sched_barrier(0)
 
             # ---- S^T = K Q^T; c outer so consecutive WMMAs hit independent accs ----
             s_accs = [zero8 for _ in range_constexpr(NK)]
@@ -309,8 +310,9 @@ def build_varlen_qkv_rope(num_waves, vt_rows, head_group):
 
             # The other buffer was last read in iteration j-1 and every wave has
             # passed that iteration's barrier, so it is free to overwrite now.
-            store_tile(next_regs, BUF - cur)
-            fx.gpu.barrier()
+            if const_expr(not skip_tail_prefetch or not mask_tail):
+                store_tile(next_regs, BUF - cur)
+                fx.gpu.barrier()
             peer = partial_sum.shuffle_xor(16, WAVE_SIZE)
             l_new = fx.fma(l_old, alpha, peer) + partial_sum
             return [m_new, l_new] + o_acc

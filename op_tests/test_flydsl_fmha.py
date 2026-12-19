@@ -1205,6 +1205,20 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         ([960] * 8, "s_1_w"),
         ([961] * 8, "s_1_w"),
         ([912] * 3, "s_1_w"),
+        ([192] * 3, "s_1_w"),
+        ([320] * 3, "s_w"),
+        ([512] * 3, "s_1_w"),
+        ([128] * 3 + [256] * 3, "s_1_w"),
+        ([1025] * 3, "s_w"),
+        ([1056] * 3, "s_w"),
+        ([1057] * 3, "s_1_w"),
+        ([1088] * 3, "s_3_h_d"),
+        ([2496] * 3, "s_1_w"),
+        ([8160] * 3, "s_w"),
+        ([256] * 3 + [1152] * 3, "s_w"),
+        ([1152] * 3 + [256] * 3, "s_w"),
+        ([0, 1, 1025, 3, 15, 64], "s_3_h_d"),
+        ([1025] * 9, "s_w"),
         ([257, 1, 0, 65, 97, 32], "s_3_h_d"),
         ([2049, 63, 32], "s_w"),
         ([1024, 1025, 7], "s_w"),
@@ -1225,6 +1239,40 @@ def test_flydsl_fmha_gfx1201_varlen_qkv_rope(lens, layout):
     rel = ((out.float() - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, f"rel_err={rel:.3e}"
     assert torch.equal(op(qkv, 16, cos, sin, cu, max(lens), 0.125), out)
+
+
+@pytest.mark.parametrize(
+    "batch, length, total, layout",
+    [
+        (3, 1056, 3168, "short_tail"),
+        (3, 1057, 3171, "full_tail"),
+        (3, 1057, 3170, "wide"),
+        (3, 1088, 3264, "wide"),
+        (3, 2496, 7488, "uniform"),
+        (3, 8160, 24480, "fixed_8160"),
+        (6, 8160, 32768, "long_first"),
+        (6, 8160, 32769, None),
+        (6, 736, 3312, None),
+        (6, 736, 3313, "standard"),
+    ],
+)
+@_gfx1201_only
+def test_gfx1201_varlen_qkv_rope_layout(batch, length, total, layout):
+    from aiter.ops.flydsl.fmha_gfx1201 import _shared_config
+
+    config = _shared_config(length, batch, total)
+    assert (config[2] if config else None) == layout
+
+
+@_gfx1201_only
+def test_gfx1201_varlen_qkv_rope_short_packs():
+    from aiter.ops.flydsl.fmha_gfx1201 import _rope_config
+
+    assert _rope_config(449, 3, 3 * 449) == (8, 2, 16)
+    assert _rope_config(512, 3, 3 * 512) == (8, 2, 16)
+    assert _rope_config(513, 3, 3 * 513) == (12, 2, 16)
+    assert _rope_config(256, 6, 6 * 256 - 1) == (16, 2, 2)
+    assert _rope_config(256, 6, 6 * 256) == (12, 2, 16)
 
 
 @_gfx1201_only
