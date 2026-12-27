@@ -1170,7 +1170,7 @@ def _rope_inputs(lens, num_heads, head_dim, dtype, cs_dtype, layout):
     return x, qkv, cos, sin
 
 
-def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
+def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim, *, bf16_products=False):
     """fp32 NeoX RoPE on q and k, then fp32 attention per sequence: [T, H, D]."""
     total = x.shape[0]
     q, k, v = x.float().view(total, 3, num_heads, head_dim).unbind(1)
@@ -1181,7 +1181,11 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         t1, t2 = t[..., :half], t[..., half:]
         return torch.cat((t1 * c - t2 * s, t2 * c + t1 * s), dim=-1)
 
-    q, k = rot(q), rot(k)
+    if bf16_products:
+        # gfx1201 matches vLLM's native BF16 product and add rounding.
+        c, s = c.bfloat16(), s.bfloat16()
+        q, k = q.bfloat16(), k.bfloat16()
+    q, k = rot(q).float(), rot(k).float()
     outs, t0 = [], 0
     for n in lens:
         qi, ki, vi = (t[t0 : t0 + n].transpose(0, 1) for t in (q, k, v))
@@ -1191,6 +1195,51 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         p = torch.softmax((qi @ ki.transpose(1, 2)) / math.sqrt(head_dim), dim=-1)
         outs.append((p @ vi).transpose(0, 1))
     return torch.cat(outs)
+
+
+def _gfx1201_rope_ref(x, cos, sin, lens):
+    return _rope_ref_fp32(x, cos, sin, lens, 16, 64, bf16_products=True)
+
+
+def _check_gfx1201_rope(out, ref):
+    # A global norm can hide a corrupt row in one head of a long sequence.
+    actual = out.float()
+    err = checkAllclose(
+        ref, actual, rtol=1e-2, atol=1e-2, tol_err_ratio=0, msg="gfx1201 ViT"
+    )
+    assert err == 0
+    assert (actual - ref).norm() / ref.norm() < 1e-2
+    return err
+
+
+@_gfx1201_only
+@pytest.mark.parametrize("lens", [[48, 0, 400], [0, 33, 1200]])
+@pytest.mark.parametrize("provide_out", [False, True])
+def test_gfx1201_varlen_qkv_rope_side_stream(lens, provide_out):
+    x, qkv, cos, sin = _rope_inputs(lens, 16, 64, torch.bfloat16, torch.bfloat16, "s_w")
+    cu = _cu_seqlens(lens)
+    out = x.new_empty((sum(lens), 16, 64)) if provide_out else None
+    op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    recorded = set()
+    original = torch.Tensor.record_stream
+
+    def record(tensor, stream):
+        if stream == side:
+            recorded.add(tensor.data_ptr())
+        original(tensor, stream)
+
+    with torch.cuda.stream(side), patch.object(torch.Tensor, "record_stream", record):
+        result = op(qkv, 16, cos, sin, cu, max(lens), out=out)
+    torch.cuda.current_stream().wait_stream(side)
+    assert result is not None
+    if provide_out:
+        assert result is out
+    for tensor in (qkv, cos, sin, cu, out):
+        if tensor is not None:
+            assert tensor.data_ptr() in recorded
+    _check_gfx1201_rope(result, _gfx1201_rope_ref(x, cos, sin, lens))
 
 
 @_gfx1201_only
@@ -1223,6 +1272,10 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         ([2049, 63, 32], "s_w"),
         ([1024, 1025, 7], "s_w"),
         ([1025, 7, 0, 512], "s_3_h_d"),
+        # Short 32-key shared-KV tiles, including a partial query block.
+        ([828] * 3, "s_1_w"),
+        ([480] * 3 + [792] * 3, "s_1_w"),
+        ([0, 1, 63, 64, 65, 1024], "s_3_h_d"),
         ([4609, 31], "s_1_w"),
     ],
 )
@@ -1235,9 +1288,8 @@ def test_flydsl_fmha_gfx1201_varlen_qkv_rope(lens, layout):
     op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
     result = op(qkv, 16, cos, sin, cu, max(lens), out=out)
     assert result is out
-    ref = _rope_ref_fp32(x, cos, sin, lens, 16, 64)
-    rel = ((out.float() - ref).norm() / ref.norm()).item()
-    assert rel < 1e-2, f"rel_err={rel:.3e}"
+    ref = _gfx1201_rope_ref(x, cos, sin, lens)
+    _check_gfx1201_rope(out, ref)
     assert torch.equal(op(qkv, 16, cos, sin, cu, max(lens), 0.125), out)
 
 
@@ -3455,7 +3507,7 @@ def run_gfx1201_varlen_qkv_rope_optest(batch, length):
         lens, 16, 64, torch.bfloat16, torch.bfloat16, "s_1_w"
     )
     cu = _cu_seqlens(lens)
-    ref = _rope_ref_fp32(x, cos, sin, lens, 16, 64)
+    ref = _gfx1201_rope_ref(x, cos, sin, lens)
     out = torch.full_like(ref, float("nan"), dtype=qkv.dtype)
     op = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd
     ret = {}
@@ -3465,8 +3517,7 @@ def run_gfx1201_varlen_qkv_rope_optest(batch, length):
     for name, fn in candidates.items():
         result, us = run_perftest(fn)
         assert result is out
-        err = checkAllclose(ref, result.float(), rtol=2e-2, atol=2e-2, msg=name)
-        assert (result.float() - ref).norm() / ref.norm() < 1e-2
+        err = _check_gfx1201_rope(result, ref)
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
