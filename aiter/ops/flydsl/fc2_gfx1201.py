@@ -49,10 +49,11 @@ def fc2_residual(x, packed, residual, bias=None):
     Pack the weight once with pack_fc2_weight. Text accepts 551 to 2048
     rows and a [2048, 6144] weight. Vision accepts 256 to 29760 rows,
     a [1024, 4096] weight and a [1024] bias. Accumulate the GEMM, bias
-    and residual in FP32 before a single BF16 conversion. Warm both text
-    tiles (e.g. 551 and 2048) and the vision tile before graph capture.
-    The caller owns residual handling
-    and must skip the next residual addition when this operation succeeds.
+    and residual in FP32 before a single BF16 conversion. Before graph
+    capture, warm the text tiles at 551 and 2048 rows and the vision tile
+    at 256 rows. Also warm 704 text rows on 28-WGP devices to cover the
+    narrow 64-row tile. The caller must skip the next residual addition
+    when this operation succeeds.
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim != 2:
         return None
@@ -81,7 +82,22 @@ def fc2_residual(x, packed, residual, bias=None):
     with torch.cuda.device(x.device):
         if get_gfx_runtime() != "gfx1201":
             return None
-        launch = build_fc2(x.device, vision, _waves_for_rows(m, vision))
+        waves = _waves_for_rows(m, vision)
+        if (
+            not vision
+            and torch.cuda.get_device_properties(x.device).multi_processor_count == 28
+        ):
+            # The 80-row tile is useful for long prefills ending on a paired tile.
+            if m > 1792 and ((m + 79) // 80) % 2 == 0:
+                launch = build_fc2(x.device, False, 4, text_rows=5)
+            else:
+                if m <= 640:
+                    waves = 8
+                elif m <= 768:
+                    waves = 4
+                launch = build_fc2(x.device, False, waves)
+        else:
+            launch = build_fc2(x.device, vision, waves)
         if (
             torch.cuda.is_current_stream_capturing()
             and getattr(launch, "_cf", None) is None
