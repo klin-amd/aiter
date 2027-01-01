@@ -547,7 +547,18 @@ def flydsl_unified_attention_gfx11(
         )
         # Only gfx1201 with the measured paged BF16 layout. The grid reads
         # cumulative query offsets on the GPU, including mixed decode rows.
-        use_grid = (
+        # RX 9070, mixed prefill chunks below the full 2048-row step.
+        compact = (
+            arch == "gfx1201"
+            and (H, HKV, D, page) == (8, 2, 256, 576)
+            and q.dtype == torch.bfloat16
+            and 2 <= batch <= 5
+            and 512 <= max_q <= total_q < 2048
+            and pds == 1
+            and _TUNE["prefill_tile"] is None
+            and torch.cuda.get_device_properties(q.device).multi_processor_count == 28
+        )
+        use_grid = compact or (
             arch == "gfx1201"
             and (H, HKV, D, page) == (8, 2, 256, 576)
             and q.dtype == torch.bfloat16
@@ -580,7 +591,7 @@ def flydsl_unified_attention_gfx11(
                 else int(_TUNE["prefill_lds_prefetch"])
             ),
             (
-                bool(rdna4_target)
+                (bool(rdna4_target) and not compact)
                 if _TUNE["prefill_lds_sched"] is None
                 else bool(_TUNE["prefill_lds_sched"])
             ),

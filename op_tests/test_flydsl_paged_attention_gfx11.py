@@ -365,24 +365,30 @@ def test_flydsl_paged_attention_gfx11_gate():
 
 @pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
 @pytest.mark.parametrize(
-    "queries",
+    "queries, slots, slots_28_wgp",
     [
-        [1024, 1024],
-        [1, 2046, 1],
-        [1, 127, 128, 1792],
-        [2044, 1, 1, 1, 1],
-        [1, 1, 1, 1, 127, 1917],
-        [2043, 1, 1, 1, 1, 1],
-        [1, 128, 1, 1787, 1, 129, 1],
-        [1, 4, 5, 127, 128, 129, 630, 1024],
-        [1, 4, 5, 127, 128, 129, 631, 1023],
-        [1] * 8 + [2040],
-        [1] * 9 + [2039],
-        [1] * 10 + [2038],
-        [1, 2046],
+        ([1024, 1024], 5, 5),
+        ([1, 2046, 1], 5, 5),
+        ([1, 127, 128, 1792], 5, 5),
+        ([2044, 1, 1, 1, 1], 5, 5),
+        ([1, 1, 1, 1, 127, 1917], 8, 8),
+        ([2043, 1, 1, 1, 1, 1], 8, 8),
+        ([1, 128, 1, 1787, 1, 129, 1], 8, 8),
+        ([1, 4, 5, 127, 128, 129, 630, 1024], 8, 8),
+        ([1, 4, 5, 127, 128, 129, 631, 1023], 0, 0),
+        ([1] * 8 + [2040], 12, 12),
+        ([1] * 9 + [2039], 12, 12),
+        ([1] * 10 + [2038], 0, 0),
+        # Partial prefill steps. Zero denotes the rectangular grid.
+        ([1, 2046], 0, 5),
+        ([512, 512], 0, 5),
+        ([1, 1, 1, 1, 1020], 0, 5),
+        ([1, 1, 1, 1, 1, 1019], 0, 0),
+        ([511, 511, 2], 0, 0),
+        ([1, 1, 7, 785], 0, 0),  # Split head dimension.
     ],
 )
-def test_gfx1201_prefill_query_grid(queries, monkeypatch):
+def test_gfx1201_prefill_query_grid(queries, slots, slots_28_wgp, monkeypatch):
     # Exercise the first, middle and last large query, tile boundaries,
     # the split-KV threshold, and the rectangular-grid fallbacks.
     routes = []
@@ -395,10 +401,9 @@ def test_gfx1201_prefill_query_grid(queries, monkeypatch):
     monkeypatch.setattr(pa, "_prefill_kernel", record)
     seq_lens = [(n, n + 577) for n in queries]
     _check(seq_lens, 8, 2, 256, 576, torch.bfloat16, "interleaved", (1.0, 1.0))
-    batch = len(queries)
-    packed = 2 <= batch <= 10 and sum(queries) == 2048 and max(queries) >= 1024
-    slots = 5 if batch <= 5 else 8 if batch <= 8 else 12
-    assert routes == [(packed, slots if packed else 0)]
+    if torch.cuda.get_device_properties(0).multi_processor_count == 28:
+        slots = slots_28_wgp
+    assert routes == [(slots > 0, slots)]
 
 
 @pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")
