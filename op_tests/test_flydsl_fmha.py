@@ -1271,6 +1271,8 @@ def test_gfx1201_varlen_qkv_rope_side_stream(lens, provide_out):
         ([513] * 16, "s_w"),
         ([960, 767, 1, 0] * 4, "s_1_w"),
         ([748] * 24, "s_w"),
+        ([961, 800, 1, 0] * 6, "s_1_w"),
+        ([1024] * 24, "s_w"),
         ([960, 767, 1, 0] * 6, "s_1_w"),
         ([257, 1, 0, 65, 97, 32], "s_3_h_d"),
         ([2049, 63, 32], "s_w"),
@@ -1336,7 +1338,9 @@ def test_gfx1201_varlen_qkv_rope_short_packs():
     assert _rope_config(747, 24, 24 * 747) == (16, 2, 4)
     assert _rope_config(748, 24, 24 * 748) == (12, 2, 16)
     assert _rope_config(960, 24, 24 * 960 - 1) == (12, 2, 16)
-    assert _rope_config(961, 24, 24 * 961) == (16, 2, 4)
+    assert _rope_config(961, 24, 24 * 961) == (16, 2, 16)
+    assert _rope_config(1024, 24, 24 * 1024 - 1) == (16, 2, 16)
+    assert _rope_config(1025, 24, 24 * 1025) == (16, 4, 16)
     assert _rope_config(576, 8, 8 * 576) == (12, 2, 4)
 
 

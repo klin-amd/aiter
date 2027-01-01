@@ -65,8 +65,8 @@ def _rope_config(length, batch, total):
     # Waves, transposed V rows per lane, heads per group and optional tail flag.
     # Use the direct tile for the measured BS16 and BS24 bands. It covers 192
     # query rows per block, with a fifth block ending at 960 rows.
-    if batch == 24 and 748 <= length <= 960:
-        return 12, 2, 16
+    if batch == 24 and 748 <= length <= 1024:
+        return (12, 2, 16) if length <= 960 else (16, 2, 16)
     if batch == 16 and 512 < length <= 960:
         return 12, 2, 16
     if batch == 1 and 256 < length <= 1024:
