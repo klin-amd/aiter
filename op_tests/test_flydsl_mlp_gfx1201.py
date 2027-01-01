@@ -4,10 +4,13 @@
 """Test packed BF16 MLP layers, partial tiles and the gfx1201 row limits."""
 
 import argparse
+from functools import partial
+
 import pandas as pd
 import pytest
 import torch
 import torch.nn.functional as F
+
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -109,13 +112,113 @@ def bench_mlp(kind, rows):
         out = _check(fn, args, ref)
         err = checkAllclose(ref.float(), out.float(), rtol=0.01, atol=0.01, msg=name)
         assert err < 0.01
-        _, us = run_perftest(lambda: fn(*args, out=out))
+        _, us = run_perftest(partial(fn, *args, out=out))
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = 2 * rows * w.numel() / (us * 1e6)
         ret[f"{name} TB/s"] = (
             x.nbytes + w.nbytes + out.nbytes + (0 if b is None else b.nbytes)
         ) / (us * 1e6)
         ret[f"{name} err"] = err
+    return ret
+
+
+def _fc2_case(kind, rows):
+    from aiter.ops.flydsl.fc2_gfx1201 import pack_fc2_weight
+
+    text = kind == "text"
+    n, k = (2048, 6144) if text else (1024, 4096)
+    rng = torch.Generator(device="cuda").manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=rng)
+
+    x, weight = rand(rows, k), rand(n, k) * (k**-0.5)
+    residual = rand(rows, n)
+    bias = None if text else rand(n)
+    ref = x.float() @ weight.float().T
+    if bias is not None:
+        ref += bias.float()
+    ref += residual.float()
+    return (x, pack_fc2_weight(weight), residual, bias), ref
+
+
+def _check_fc2(fn, args, ref):
+    out = fn(*args)
+    assert out is not None and out.dtype == torch.bfloat16
+    assert out.shape == ref.shape and torch.isfinite(out).all()
+    error = checkAllclose(
+        ref, out.float(), rtol=0.005, atol=0.0005, tol_err_ratio=0, msg="FC2"
+    )
+    assert error == 0
+    rel = (out.float() - ref).norm() / ref.norm()
+    assert rel < 0.005
+    return out, rel.item()
+
+
+@pytest.mark.parametrize("kind,rows", [(k, m) for k, ms in _CASES.items() for m in ms])
+def test_fc2_residual(kind, rows):
+    from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
+
+    args, ref = _fc2_case(kind, rows)
+    residual = args[2].clone()
+    out, _ = _check_fc2(fc2_residual, args, ref)
+    assert torch.equal(args[2], residual)
+    assert torch.equal(fc2_residual(*args), out)
+
+
+@pytest.mark.parametrize("kind", _CASES)
+def test_fc2_fallback(kind, monkeypatch):
+    from aiter.ops.flydsl import fc2_gfx1201 as fc2
+
+    (x, w, r, b), _ = _fc2_case(kind, _CASES[kind][0])
+    fn = fc2.fc2_residual
+    assert fn(x[:-1], w, r[:-1], b) is None
+    rows = _CASES[kind][-1] + 1
+    assert fn(x.new_empty(rows, x.size(1)), w, r.new_empty(rows, r.size(1)), b) is None
+    assert fn(x, w[:-1], r, b) is None
+    assert fn(x, w, r[:-1], b) is None
+    assert fn(x, w, r.half(), b) is None
+    assert fn(x, w, r, r[0] if b is None else None) is None
+    assert fn(x, w, r.T.contiguous().T, b) is None
+    assert fn(x, w, r.new_empty(r.numel() + 1)[1:].view_as(r), b) is None
+    with pytest.raises(ValueError):
+        fc2.pack_fc2_weight(x)
+    monkeypatch.setattr(fc2, "get_gfx_runtime", lambda: "gfx1151")
+    assert fn(x, w, r, b) is None
+
+
+@pytest.mark.parametrize("kind,rows", [("text", 551), ("text", 2048), ("vision", 257)])
+def test_fc2_side_stream_graph(kind, rows):
+    from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
+
+    args, ref = _fc2_case(kind, rows)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        expected, _ = _check_fc2(fc2_residual, args, ref)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=side):
+            out = fc2_residual(*args)
+        out.fill_(float("nan"))
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(side)
+    assert torch.equal(out, expected)
+
+
+@benchmark()
+def bench_fc2(kind, rows):
+    from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
+
+    args, ref = _fc2_case(kind, rows)
+    ret = {}
+    for name, fn in {"FlyDSL": fc2_residual}.items():
+        out, rel = _check_fc2(fn, args, ref)
+        _, us = run_perftest(partial(fn, *args))
+        nbytes = out.nbytes + sum(t.nbytes for t in args if t is not None)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = 2 * rows * args[1].numel() / (us * 1e6)
+        ret[f"{name} TB/s"] = nbytes / (us * 1e6)
+        ret[f"{name} rel L2"] = rel
     return ret
 
 
@@ -126,6 +229,12 @@ def main():
     if _supported():
         df = pd.DataFrame([bench_mlp(k, m) for k in args.kind for m in _CASES[k]])
         aiter.logger.info("MLP projections\n%s", df.to_string(index=False))
+        fc2 = pd.DataFrame([bench_fc2(k, m) for k in args.kind for m in _CASES[k]])
+        try:
+            summary = fc2.to_markdown(index=False)
+        except ImportError:  # pandas uses the optional tabulate package.
+            summary = fc2.to_string(index=False)
+        aiter.logger.info("FC2 with residual\n%s", summary)
 
 
 if __name__ == "__main__":
