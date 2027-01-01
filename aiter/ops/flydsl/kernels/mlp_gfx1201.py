@@ -14,28 +14,32 @@ from .kernels_common import LOG2E
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
-@lru_cache(maxsize=16)
-def build_projection(device, gate, small=False):
-    """Cache by GPU, epilogue and tile. The row count is a runtime argument."""
-    # Short vision inputs use 96 x 128 blocks to expose more parallelism.
-    # Larger ones use eight waves to cover 128 x 256 elements per block.
-    large_vision = not gate and not small
+@lru_cache(maxsize=64)
+def build_projection(device, gate, n, k_dim, block_n):
+    """Cache by GPU, epilogue, weight dimensions and tile. M stays dynamic."""
+    # Gate/up pairs share a wave. Vision keeps the original 96x128 and 128x256 tiles.
+    large_vision = not gate and block_n == 256
     group, pad = 8, 8
     if large_vision:
         r, c, wm, wn, sk = 8, 2, 1, 8, 1
     elif gate:
-        r, c, wm, wn, sk = 4, 4, 1, 4, 2
+        r, c, wm, wn, sk = 4, 4, 1, block_n // 64, 2
     else:
         r, c, wm, wn, sk = 6, 2, 1, 4, 2
-    N, K = (12288, 2048) if gate else (4096, 1024)
-    out_dim = N // 2 if gate else N
+    # X and packed W share a padded K stride. M tails use bounded buffers.
+    K = (k_dim + 63) // 64 * 64
+    width = n // 2 if gate else n
+    out_dim = (width + 7) // 8 * 8
+    packed_n = (width + 15) // 16 * 16 * (2 if gate else 1)
     bm, bn, bk = r * wm * 16, c * wn * 16, 16 * sk
     nt = wm * wn * 32
-    nb = N // bn
+    nb = (n + bn - 1) // bn
     nr = bm * bk // (nt * 8)
     loops = K // bk
     stride = bk + pad
     sz = bm * stride
+    weight_limit = packed_n * K * 2 if n % bn else None
+    bias_limit = out_dim * 2 if n % bn else None
     dtype = fx.BFloat16
     fp = fx.Float32
 
@@ -66,7 +70,9 @@ def build_projection(device, gate, small=False):
         x = ptr_buf_tensor(
             X, num_records_bytes=rows * (K * 2), elem=dtype, unit_elems=8, unit_stride=1
         )
-        w = ptr_buf_tensor(W, elem=dtype, unit_elems=8, unit_stride=1)
+        w = ptr_buf_tensor(
+            W, num_records_bytes=weight_limit, elem=dtype, unit_elems=8, unit_stride=1
+        )
         y = ptr_buf_tensor(
             Y,
             num_records_bytes=rows * (out_dim * 2),
@@ -75,7 +81,9 @@ def build_projection(device, gate, small=False):
             unit_stride=1,
         )
         if const_expr(not gate):
-            bias = ptr_buf_tensor(B, elem=dtype, unit_elems=8, unit_stride=1)
+            bias = ptr_buf_tensor(
+                B, num_records_bytes=bias_limit, elem=dtype, unit_elems=8, unit_stride=1
+            )
             lut = ptr_buf_tensor(T, elem=dtype, unit_elems=1)
         sm = fx.SharedAllocator().allocate(Shared).peek().x.ptr
         tid = fx.thread_idx.x
@@ -84,13 +92,22 @@ def build_projection(device, gate, small=False):
         lane = tid % 32
         lo = lane % 16
         hi = lane // 16
-        # Group complete row tiles for weight reuse. Map the final partial group row-major.
-        full = ((rows + bm - 1) // (group * bm)) * (group * nb)
-        use_group = bid < full
-        row_tile = use_group.select(
-            bid // (group * nb) * group + bid % group, bid // nb
-        )
-        col_tile = use_group.select(bid // group % nb, bid % nb)
+        if const_expr(gate):
+            # Reuse each weight tile across the rows remaining in its group.
+            group_row = bid // (group * nb) * group
+            remaining = (rows + bm - 1) // bm - group_row
+            active = (remaining < group).select(remaining, group)
+            local = bid % (group * nb)
+            row_tile = group_row + local % active
+            col_tile = local // active
+        else:
+            # Group complete row tiles for weight reuse. Map the final partial group row-major.
+            full = ((rows + bm - 1) // (group * bm)) * (group * nb)
+            use_group = bid < full
+            row_tile = use_group.select(
+                bid // (group * nb) * group + bid % group, bid // nb
+            )
+            col_tile = use_group.select(bid // group % nb, bid % nb)
         m0 = row_tile * bm
         n0 = col_tile * (bn // 16) + (wave % wn) * c
         rm = wave // wn * (r * 16)
@@ -103,6 +120,13 @@ def build_projection(device, gate, small=False):
                 ),
             )
             return fx.make_view(p, fx.make_layout(8, 1))
+
+        def output_offset(row, col):
+            offset = row * out_dim + col
+            if const_expr(n % bn != 0):
+                # Route excess vectors past the bounded output, never into the next row.
+                offset = (col < out_dim).select(offset, rows * out_dim)
+            return offset
 
         def load_x(t):
             regs = []
@@ -148,30 +172,63 @@ def build_projection(device, gate, small=False):
         store_x(load_x(fx.Int32(0)), 0)
         fx.gpu.barrier()
         init = [Vec.filled(8, 0.0, fp) for _ in range_constexpr(r * c)] + wt
-        for it, state in range(0, loops - 1, 1, init=init):
-            step = fx.Int32(it)
-            nxt = step + 1
-            buf = (step & 1) * sz
-            if const_expr(not large_vision):
-                xr = load_x(nxt)
-                wr = load_w(nxt)
-                # Keep both loads ahead of the WMMA loop.
+        if const_expr(gate):
+            # Two K steps reuse fixed LDS offsets and overlap next-tile loads with WMMA.
+            for it, state in range(0, loops // 2 - 1, 1, init=init):
+                step = fx.Int32(it) * 2
+                xr0 = load_x(step + 1)
+                wr0 = load_w(step + 1)
                 fx.rocdl.sched_barrier(0)
-            else:
-                # Let the scheduler interleave vision loads and WMMA.
-                wr = load_w(nxt)
-                xr = load_x(nxt)
-            a = dot(
-                buf, state, [Vec(state[r * c + z]) for z in range_constexpr(sk * c)]
+                store_x(xr0, sz)
+                a0 = dot(
+                    fx.Int32(0),
+                    state,
+                    [Vec(state[r * c + z]) for z in range_constexpr(sk * c)],
+                )
+                fx.gpu.barrier()
+                xr1 = load_x(step + 2)
+                wr1 = load_w(step + 2)
+                fx.rocdl.sched_barrier(0)
+                store_x(xr1, 0)
+                a1 = dot(fx.Int32(sz), a0, wr0)
+                fx.gpu.barrier()
+                result = yield a1 + wr1
+            xr0 = load_x(fx.Int32(loops - 1))
+            wr0 = load_w(fx.Int32(loops - 1))
+            fx.rocdl.sched_barrier(0)
+            store_x(xr0, sz)
+            a0 = dot(
+                fx.Int32(0),
+                result,
+                [Vec(result[r * c + z]) for z in range_constexpr(sk * c)],
             )
-            store_x(xr, sz - buf)
             fx.gpu.barrier()
-            result = yield a + wr
-        last = dot(
-            fx.Int32(sz),
-            result,
-            [Vec(result[r * c + z]) for z in range_constexpr(sk * c)],
-        )
+            last = dot(fx.Int32(sz), a0, wr0)
+        else:
+            for it, state in range(0, loops - 1, 1, init=init):
+                step = fx.Int32(it)
+                nxt = step + 1
+                buf = (step & 1) * sz
+                if const_expr(not large_vision):
+                    xr = load_x(nxt)
+                    wr = load_w(nxt)
+                    # Keep both loads ahead of the WMMA loop.
+                    fx.rocdl.sched_barrier(0)
+                else:
+                    # Let the scheduler interleave vision loads and WMMA.
+                    wr = load_w(nxt)
+                    xr = load_x(nxt)
+                a = dot(
+                    buf, state, [Vec(state[r * c + z]) for z in range_constexpr(sk * c)]
+                )
+                store_x(xr, sz - buf)
+                fx.gpu.barrier()
+                result = yield a + wr
+            last = dot(
+                fx.Int32(sz),
+                result,
+                [Vec(result[r * c + z]) for z in range_constexpr(sk * c)],
+            )
         if const_expr(gate):
             for i in range_constexpr(r):
                 for j in range_constexpr(c // 2):
@@ -190,7 +247,7 @@ def build_projection(device, gate, small=False):
                         )
                     buf_copy_store(
                         y,
-                        row * (N // 2) + col,
+                        output_offset(row, col),
                         Vec.from_elements(out, dtype),
                         elem=dtype,
                         unit_elems=8,
@@ -210,7 +267,9 @@ def build_projection(device, gate, small=False):
                             dtype(buf_copy_load(lut, address, elem=dtype, unit_elems=1))
                         )
                     value = Vec.from_elements(v, dtype)
-                    buf_copy_store(y, row * N + col, value, elem=dtype, unit_elems=8)
+                    buf_copy_store(
+                        y, output_offset(row, col), value, elem=dtype, unit_elems=8
+                    )
 
     @flyc.jit
     def launch(

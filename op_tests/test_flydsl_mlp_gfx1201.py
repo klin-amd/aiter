@@ -76,6 +76,83 @@ def test_mlp_projection(kind, rows):
     assert torch.equal(mlp_projection(*args), out)
 
 
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (1, 2, 1),
+        (65, 510, 65),
+        (577, 12160, 2048),
+        (1025, 1058, 130),
+        (1244, 12288, 2056),
+        (2048, 18432, 2560),
+    ],
+)
+def test_gate_up_dimensions(m, n, k):
+    from aiter.ops.flydsl.mlp_gfx1201 import mlp_projection, pack_projection_weight
+
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=rng)
+    w = torch.randn(n, k, device=x.device, dtype=x.dtype, generator=rng) * k**-0.5
+    g, u = (x.float() @ w.float().T).bfloat16().float().chunk(2, -1)
+    ref = (F.silu(g) * u).bfloat16()
+    packed = pack_projection_weight(w, gate=True)
+    y = _check(mlp_projection, (x, packed), ref)
+    assert checkAllclose(ref.float(), y.float(), rtol=0.02, atol=0.002) <= 0.001
+    assert torch.equal(y, mlp_projection(x, packed, block_n=256))
+    assert mlp_projection(x, packed, block_n=128) is None
+    assert mlp_projection(x, packed._replace(k=k + 1)) is None
+    with pytest.raises(ValueError):
+        pack_projection_weight(w[:-1], gate=True)
+
+
+@pytest.mark.parametrize(
+    "m,n,k", [(1, 1, 1), (257, 257, 129), (1025, 4104, 1024), (2049, 3072, 768)]
+)
+def test_gelu_dimensions(m, n, k):
+    from aiter.ops.flydsl.mlp_gfx1201 import (
+        gelu_table,
+        mlp_projection,
+        pack_projection_weight,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=rng)
+    w = torch.randn(n, k, device=x.device, dtype=x.dtype, generator=rng) * k**-0.5
+    b = torch.randn(n, device=x.device, dtype=x.dtype, generator=rng)
+    table = gelu_table(x.device)
+    packed = pack_projection_weight(w, gate=False)
+    ref = F.gelu((x.float() @ w.float().T + b.float()).bfloat16())
+    y = _check(mlp_projection, (x, packed, b, table), ref)
+    assert checkAllclose(ref.float(), y.float(), rtol=0.02, atol=0.002) <= 0.001
+    assert torch.equal(
+        y, mlp_projection(x, packed, b, table, block_n=256 if m <= 2048 else 128)
+    )
+    assert mlp_projection(x, packed, b, table, block_n=512) is None
+
+
+def test_gate_and_vision_same_shape():
+    from aiter.ops.flydsl.mlp_gfx1201 import (
+        gelu_table,
+        mlp_projection,
+        pack_mlp_weight,
+        pack_projection_weight,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    x = torch.randn(768, 1024, device="cuda", dtype=torch.bfloat16, generator=rng)
+    w = torch.randn(4096, 1024, device=x.device, dtype=x.dtype, generator=rng) / 32
+    bias = torch.randn(4096, device=x.device, dtype=x.dtype, generator=rng)
+    table = gelu_table(x.device)
+    vision, gate = pack_mlp_weight(w), pack_projection_weight(w, gate=True)
+    assert mlp_projection(x, gate, bias, table) is None
+    assert mlp_projection(x, vision) is None
+    g, u = F.linear(x, w).float().chunk(2, -1)
+    ref = (F.silu(g) * u).bfloat16()
+    _check(mlp_projection, (x, vision, bias, table), F.gelu(F.linear(x, w, bias)))
+    _check(mlp_projection, (x, gate), ref)
+    _check(mlp_projection, (x, vision, bias, table), F.gelu(F.linear(x, w, bias)))
+
+
 @pytest.mark.parametrize("kind", _CASES)
 def test_mlp_projection_fallback(kind):
     from aiter.ops.flydsl.mlp_gfx1201 import mlp_projection, pack_mlp_weight
