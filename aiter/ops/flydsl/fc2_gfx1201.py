@@ -32,9 +32,14 @@ def pack_fc2_weight(w):
 
 
 def _waves_for_rows(m, vision):
-    """Select from the two layouts measured on the Radeon AI PRO R9700."""
+    """Choose the FC2 tile by projection and row count."""
     if vision:
+        # The wider 96x256 tile helped in these vision bands.
+        if 4480 < m <= 4704 or 5184 < m <= 5376 or 8192 < m <= 22528:
+            return 8
         return 4
+    if m > 2048:
+        return 8
     # One 64-row tile needs 2048 / 256 = 8 wide workgroups.
     # Across a group of four row tiles, a half-full or smaller final
     # group ran faster with the narrower 128-column tile in MLP replay.
@@ -46,13 +51,13 @@ def _waves_for_rows(m, vision):
 def fc2_residual(x, packed, residual, bias=None):
     """Return BF16 linear(x, W, bias) + residual, or None for fallback.
 
-    Pack the weight once with pack_fc2_weight. Text accepts 551 to 2048
+    Pack the weight once with pack_fc2_weight. Text accepts 551 to 5632
     rows and a [2048, 6144] weight. Vision accepts 256 to 29760 rows,
     a [1024, 4096] weight and a [1024] bias. Accumulate the GEMM, bias
     and residual in FP32 before a single BF16 conversion. Before graph
-    capture, warm the text tiles at 551 and 2048 rows and the vision tile
-    at 256 rows. Also warm 704 text rows on 28-WGP devices to cover the
-    narrow 64-row tile. The caller must skip the next residual addition
+    capture, warm the text tiles at 551, 2048 and 2049 rows and vision tiles
+    at 256 and 4608 rows. On 28-WGP devices, also warm 704 text rows
+    for the narrow 64-row tile. The caller must skip the next residual addition
     when this operation succeeds.
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim != 2:
@@ -62,7 +67,7 @@ def fc2_residual(x, packed, residual, bias=None):
         n = 1024
         if not isinstance(bias, torch.Tensor) or bias.shape != (n,):
             return None
-    elif k == 6144 and 551 <= m <= 2048 and bias is None:
+    elif k == 6144 and 551 <= m <= 5632 and bias is None:
         n = 2048
     else:
         return None
@@ -83,7 +88,9 @@ def fc2_residual(x, packed, residual, bias=None):
         if get_gfx_runtime() != "gfx1201":
             return None
         waves = _waves_for_rows(m, vision)
-        if (
+        if not vision and m > 2048:
+            launch = build_fc2(x.device, False, waves, text_rows=6)
+        elif (
             not vision
             and torch.cuda.get_device_properties(x.device).multi_processor_count == 28
         ):

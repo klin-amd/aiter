@@ -547,25 +547,33 @@ def flydsl_unified_attention_gfx11(
         )
         # Only gfx1201 with the measured paged BF16 layout. The grid reads
         # cumulative query offsets on the GPU, including mixed decode rows.
-        # RX 9070, mixed prefill chunks below the full 2048-row step.
-        compact = (
+        grid_layout = (
             arch == "gfx1201"
             and (H, HKV, D, page) == (8, 2, 256, 576)
             and q.dtype == torch.bfloat16
-            and 2 <= batch <= 5
+            and 2 <= batch <= (12 if total_q > 4096 else 10)
+        )
+        # RX 9070, mixed prefill chunks below the full 2048-row step.
+        compact = (
+            grid_layout
+            and batch <= 5
             and 512 <= max_q <= total_q < 2048
             and pds == 1
             and _TUNE["prefill_tile"] is None
             and torch.cuda.get_device_properties(q.device).multi_processor_count == 28
         )
-        use_grid = compact or (
-            arch == "gfx1201"
-            and (H, HKV, D, page) == (8, 2, 256, 576)
-            and q.dtype == torch.bfloat16
-            and 2 <= batch <= 10
-            and total_q == 2048
-            and max_q >= 1024
+        large = (
+            grid_layout
+            and 2048 < total_q <= 5632
+            and max_q >= 512
+            and pds == 1
+            and _TUNE["prefill_tile"] is None
         )
+        use_grid = (
+            compact or large or (grid_layout and total_q == 2048 and max_q >= 1024)
+        )
+        # Look further ahead for LDS reads on large single-partition grids.
+        prefetch = 10 if large else (4 if D > 128 else 2)
         # Unroll only the prefix scan needed by this batch bucket.
         slots_per_grid = 5 if batch <= 5 else 8 if batch <= 8 else 12
         exe = _prefill_kernel(
@@ -583,10 +591,8 @@ def flydsl_unified_attention_gfx11(
             dbuf,
             pqr,
             wpe,
-            # LDS operands fetched this many WMMAs ahead: deeper at head_dim
-            # 256, where the tile spills anyway and depth 2 only adds pressure
             (
-                (4 if D > 128 else 2)
+                prefetch
                 if _TUNE["prefill_lds_prefetch"] is None
                 else int(_TUNE["prefill_lds_prefetch"])
             ),

@@ -122,6 +122,28 @@ def bench_mlp(kind, rows):
     return ret
 
 
+_FC2_CASES = {
+    "text": (551, 643, 1024, 2047, 2048, 2049, 2688, 4095, 4096, 4097, 5631, 5632),
+    "vision": (
+        256,
+        257,
+        2048,
+        2049,
+        4608,
+        5376,
+        8160,
+        8192,
+        8193,
+        11904,
+        16384,
+        22528,
+        22529,
+        29759,
+        29760,
+    ),
+}
+
+
 def _fc2_case(kind, rows):
     from aiter.ops.flydsl.fc2_gfx1201 import pack_fc2_weight
 
@@ -155,7 +177,9 @@ def _check_fc2(fn, args, ref):
     return out, rel.item()
 
 
-@pytest.mark.parametrize("kind,rows", [(k, m) for k, ms in _CASES.items() for m in ms])
+@pytest.mark.parametrize(
+    "kind,rows", [(k, m) for k, ms in _FC2_CASES.items() for m in ms]
+)
 def test_fc2_residual(kind, rows):
     from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
 
@@ -173,7 +197,7 @@ def test_fc2_fallback(kind, monkeypatch):
     (x, w, r, b), _ = _fc2_case(kind, _CASES[kind][0])
     fn = fc2.fc2_residual
     assert fn(x[:-1], w, r[:-1], b) is None
-    rows = _CASES[kind][-1] + 1
+    rows = _FC2_CASES[kind][-1] + 1
     assert fn(x.new_empty(rows, x.size(1)), w, r.new_empty(rows, r.size(1)), b) is None
     assert fn(x, w[:-1], r, b) is None
     assert fn(x, w, r[:-1], b) is None
@@ -187,7 +211,25 @@ def test_fc2_fallback(kind, monkeypatch):
     assert fn(x, w, r, b) is None
 
 
-@pytest.mark.parametrize("kind,rows", [("text", 551), ("text", 2048), ("vision", 257)])
+@pytest.mark.parametrize("lo,hi", [(4481, 4704), (5185, 5376), (8193, 22528)])
+def test_fc2_vision_ranges(lo, hi):
+    from aiter.ops.flydsl.fc2_gfx1201 import _waves_for_rows
+
+    assert [_waves_for_rows(m, True) for m in (lo - 1, lo, hi, hi + 1)] == [4, 8, 8, 4]
+
+
+@pytest.mark.parametrize(
+    "kind,rows",
+    [
+        ("text", 551),
+        ("text", 2048),
+        ("text", 4096),
+        ("text", 5632),
+        ("vision", 257),
+        ("vision", 4608),
+        ("vision", 12288),
+    ],
+)
 def test_fc2_side_stream_graph(kind, rows):
     from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
 
@@ -229,7 +271,7 @@ def main():
     if _supported():
         df = pd.DataFrame([bench_mlp(k, m) for k in args.kind for m in _CASES[k]])
         aiter.logger.info("MLP projections\n%s", df.to_string(index=False))
-        fc2 = pd.DataFrame([bench_fc2(k, m) for k in args.kind for m in _CASES[k]])
+        fc2 = pd.DataFrame([bench_fc2(k, m) for k in args.kind for m in _FC2_CASES[k]])
         try:
             summary = fc2.to_markdown(index=False)
         except ImportError:  # pandas uses the optional tabulate package.
