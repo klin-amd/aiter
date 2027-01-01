@@ -123,8 +123,24 @@ def bench_mlp(kind, rows):
 
 
 _FC2_CASES = {
-    "text": (551, 643, 1024, 2047, 2048, 2049, 2688, 4095, 4096),
-    "vision": (256, 257, 2048, 2049, 4608, 5376, 8160, 11904, 16384, 29759, 29760),
+    "text": (551, 643, 1024, 2047, 2048, 2049, 2688, 4095, 4096, 4097, 5631, 5632),
+    "vision": (
+        256,
+        257,
+        2048,
+        2049,
+        4608,
+        5376,
+        8160,
+        8192,
+        8193,
+        11904,
+        16384,
+        22528,
+        22529,
+        29759,
+        29760,
+    ),
 }
 
 
@@ -195,9 +211,7 @@ def test_fc2_fallback(kind, monkeypatch):
     assert fn(x, w, r, b) is None
 
 
-@pytest.mark.parametrize(
-    "lo,hi", [(4481, 4704), (5185, 5376), (11137, 11904), (14593, 16384)]
-)
+@pytest.mark.parametrize("lo,hi", [(4481, 4704), (5185, 5376), (8193, 22528)])
 def test_fc2_vision_ranges(lo, hi):
     from aiter.ops.flydsl.fc2_gfx1201 import _waves_for_rows
 
@@ -206,7 +220,15 @@ def test_fc2_vision_ranges(lo, hi):
 
 @pytest.mark.parametrize(
     "kind,rows",
-    [("text", 551), ("text", 2048), ("text", 4096), ("vision", 257), ("vision", 4608)],
+    [
+        ("text", 551),
+        ("text", 2048),
+        ("text", 4096),
+        ("text", 5632),
+        ("vision", 257),
+        ("vision", 4608),
+        ("vision", 12288),
+    ],
 )
 def test_fc2_side_stream_graph(kind, rows):
     from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual

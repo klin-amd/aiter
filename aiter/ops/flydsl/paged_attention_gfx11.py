@@ -551,7 +551,7 @@ def flydsl_unified_attention_gfx11(
             arch == "gfx1201"
             and (H, HKV, D, page) == (8, 2, 256, 576)
             and q.dtype == torch.bfloat16
-            and 2 <= batch <= 10
+            and 2 <= batch <= (12 if total_q > 4096 else 10)
         )
         # RX 9070, mixed prefill chunks below the full 2048-row step.
         compact = (
@@ -564,7 +564,7 @@ def flydsl_unified_attention_gfx11(
         )
         large = (
             grid_layout
-            and 2048 < total_q <= 4096
+            and 2048 < total_q <= 5632
             and max_q >= 512
             and pds == 1
             and _TUNE["prefill_tile"] is None
