@@ -18,7 +18,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 
 @lru_cache(maxsize=16)
-def build(device):
+def build(device, rows=2048):
     elem = fx.BFloat16
     threads = 32
 
@@ -54,7 +54,7 @@ def build(device):
         if block >= count:
             i = (block - count) * threads + tid
             head = i % 16
-            if i < (2048 - d) * 16:
+            if i < (rows - d) * 16:
 
                 def rd(ptr, j, ty):
                     return fx.Float32(
@@ -205,7 +205,9 @@ def build(device):
         conv_gdn(
             X, W, S, CU, ID, H, BI, TI, AA, BB, L, F, D, Q, K, V, G, B, n, d
         ).launch(
-            grid=(n * 48 + 32768 // threads, 1, 1), block=(threads, 1, 1), stream=stream
+            grid=(n * 48 + rows * 16 // threads, 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
         )
 
     return launch

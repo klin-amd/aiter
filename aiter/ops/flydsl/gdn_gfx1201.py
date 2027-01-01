@@ -123,14 +123,14 @@ def gdn_conv_prep(
 ):
     """Apply bias-free width-4 causal Conv1D, SiLU and packed GDN preparation.
 
-    This inference op expects 2048 BF16 QKV rows with 16 heads of width 128
-    per projection. The first num_decodes sequences have one token each.
+    Expect 2048 or 4096 BF16 QKV rows with 16 heads of width 128 per
+    projection. The first num_decodes sequences have one token each.
     For the remaining rows return normalized Q/K, V and FP32 gate and beta.
     Decode rows are returned first, in packed QKV layout.
 
     Trusted scheduler metadata stays on device. Offsets must increase strictly
-    from 0 to 2048. Each sequence owns a distinct, valid, writable state page
-    disjoint from the inputs. Supply one (sequence, zero-based local chunk)
+    from 0 to the input row count. Each sequence owns a distinct, valid,
+    writable state page disjoint from the inputs. Supply one (sequence, zero-based local chunk)
     pair per eight tokens, including each partial tail, with no duplicates.
     The caller must guarantee these values, including exclusive state access.
 
@@ -153,6 +153,9 @@ def gdn_conv_prep(
     )
     if not all(torch.is_tensor(t) for t in args) or not x.is_cuda:
         return None
+    if x.ndim != 2 or x.shape[0] not in (2048, 4096):
+        return None
+    rows = x.shape[0]
     batch = state_indices.numel()
     chunks = chunk_seq.numel()
     if not (
@@ -160,7 +163,7 @@ def gdn_conv_prep(
         and type(num_decodes) is int
         and 0 < num_decodes < batch
         and all(t.device == x.device and t.layout == torch.strided for t in args)
-        and x.shape == (2048, 6144)
+        and x.shape[1] == 6144
         and x.stride() == (8192, 1)
         and weight.shape == (6144, 4)
         and weight.is_contiguous()
@@ -170,7 +173,7 @@ def gdn_conv_prep(
         and state.size(0) >= batch
         and state.size(0) * 589824 * 2 < 2**31
         and all(t.data_ptr() % 8 == 0 for t in (x, weight, state))
-        and a.shape == b.shape == (2048, 16)
+        and a.shape == b.shape == (rows, 16)
         and a.stride() == b.stride() == (32, 1)
         and a_log.shape == dt_bias.shape == (16,)
         and a_log.is_contiguous()
@@ -181,7 +184,7 @@ def gdn_conv_prep(
         and has_history.dtype == torch.bool
         and has_history.is_contiguous()
         and cu_seqlens.shape == (batch + 1,)
-        and 256 <= chunks <= 256 + batch - 1
+        and rows // 8 <= chunks <= rows // 8 + batch - 1
         and chunk_seq.shape == chunk_idx.shape == (chunks,)
         and all(
             t.dtype == torch.int32 and t.is_contiguous()
@@ -195,7 +198,7 @@ def gdn_conv_prep(
     ):
         return None
     with torch.cuda.device(x.device):
-        n = 2048 - num_decodes
+        n = rows - num_decodes
         outputs = (
             x.new_empty((num_decodes, 6144)),
             *(x.new_empty((n, 16, 128)) for _ in range(3)),
@@ -203,7 +206,7 @@ def gdn_conv_prep(
             a_log.new_empty((n, 16)),
         )
         _run_compiled(
-            _build_conv(x.device),
+            _build_conv(x.device, rows),
             *(ptr_arg(t) for t in (*args, *outputs)),
             chunks,
             num_decodes,

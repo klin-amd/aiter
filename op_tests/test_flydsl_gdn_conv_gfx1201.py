@@ -30,7 +30,7 @@ def _supported():
 pytestmark = pytest.mark.skipif(not _supported(), reason="requires gfx1201")
 
 
-def _inputs(batch, history=True):
+def _inputs(batch, history=True, rows=2048):
     rng = torch.Generator(device="cuda").manual_seed(1234 + batch)
 
     def rand(*shape):
@@ -40,16 +40,16 @@ def _inputs(batch, history=True):
         return torch.tensor(values, device="cuda", dtype=torch.int32)
 
     lengths = [1, 1, 2, 3, 7, 8, 9, 64, 65][: batch - 1]
-    lengths.append(2048 - sum(lengths))
+    lengths.append(rows - sum(lengths))
     chunks = [
         (i, j) for i, length in enumerate(lengths) for j in range((length + 7) // 8)
     ]
     seq, idx = zip(*chunks)
     storage = rand(batch + 2, 96, 6144)
     state = storage[:, :3].transpose(1, 2)
-    gates = rand(2048, 32)
+    gates = rand(rows, 32)
     return (
-        rand(2048, 8192)[:, :6144],
+        rand(rows, 8192)[:, :6144],
         rand(6144, 4),
         state,
         meta(list(accumulate(lengths, initial=0))),
@@ -122,18 +122,22 @@ def _check(op, args, storage):
 @pytest.mark.parametrize(
     "batch,history", [(3, True), (6, False), (10, True), (10, False)]
 )
-def test_mixed(batch, history):
+@pytest.mark.parametrize("rows", [2048, 4096])
+def test_mixed(batch, history, rows):
     from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
 
-    _check(gdn_conv_prep, *_inputs(batch, history))
+    _check(gdn_conv_prep, *_inputs(batch, history, rows))
 
 
-def test_reject_before_update():
+@pytest.mark.parametrize("rows", [2048, 4096])
+def test_reject_before_update(rows):
     from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
 
-    args, storage = _inputs(6)
+    args, storage = _inputs(6, rows=rows)
     before = storage.clone()
     for index, value in (
+        (0, args[0][:-1]),
+        (8, args[8][:-1]),
         (0, args[0].contiguous()),
         (2, args[2].contiguous()),
         (3, args[3].long()),
