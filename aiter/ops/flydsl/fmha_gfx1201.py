@@ -56,7 +56,9 @@ def _shared_config(length, batch, total):
             return (16, 8, "standard") if length > 896 else None
     if batch == 3 and length > 960:
         return 16, 1, "standard"
-    return 8, 16, "standard"
+    # Short BS3/BS6 packs use the 32-key WMMA tile. Four waves cover
+    # 64 query rows per block, reducing idle rows in the last block.
+    return 4, 16, "standard"
 
 
 def _rope_config(length, batch, total):
@@ -109,7 +111,11 @@ def _rope_kernel(device, config):
 def flash_attn_varlen_qkv_rope_fwd_gfx1201(
     qkv, num_heads, cos, sin, cu_seqlens, max_seqlen, softmax_scale=None, out=None
 ):
-    """Use device-resident prefix sums. The caller supplies their maximum length."""
+    """Launch packed ViT attention without reading offsets back to the host.
+
+    The caller supplies nondecreasing int32 offsets starting at zero and
+    ending at the packed token count. max_seqlen must cover every sequence.
+    """
     if (
         num_heads != 16
         or not isinstance(max_seqlen, int)
@@ -159,8 +165,15 @@ def flash_attn_varlen_qkv_rope_fwd_gfx1201(
     ):
         return None
     with torch.cuda.device(qkv.device):
+        stream = torch.cuda.current_stream()
+        # The launch uses raw pointers. Keep allocations from other streams
+        # alive until this stream finishes both staging and attention.
+        for tensor in (qkv, cos, sin, cu_seqlens):
+            tensor.record_stream(stream)
         if out is None:
             out = qkv.new_empty(shape)
+        else:
+            out.record_stream(stream)
         shared = _shared_config(max_seqlen, batch, total)
         if shared is not None:
             return shared_kv.run(qkv, cos, sin, cu_seqlens, max_seqlen, out, *shared)
@@ -178,6 +191,6 @@ def flash_attn_varlen_qkv_rope_fwd_gfx1201(
             ptr_arg(sin),
             batch,
             max_seqlen,
-            torch.cuda.current_stream(),
+            stream,
         )
     return out

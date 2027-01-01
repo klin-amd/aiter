@@ -179,11 +179,11 @@ def build_attn(device, num_waves, head_group, layout):
     FIXED = layout == "fixed_8160"
     SHORT_TAIL = layout == "short_tail"
     FULL_TAIL = layout == "full_tail"
-    EARLY_STORE = SHORT_TAIL or FULL_TAIL
-    PEEL = EARLY_STORE or FIXED
+    PEEL = SHORT_TAIL or FULL_TAIL or FIXED
+    EARLY_STORE = SHORT_TAIL or FULL_TAIL or LONG_FIRST
     BLOCK_N = 64 if WIDE else 32
     ND, NK = D // 16, BLOCK_N // 16
-    assert num_waves in (8, 16)
+    assert num_waves in (8, 16) or (num_waves == 4 and not WIDE)
     # Two alternating LDS buffers, padded by one vector per row.
     # With 64 keys this uses 2 * (64 * 72 + 64 * 72) * 2 = 36,864 bytes.
     K_ROW = D + 8
@@ -326,227 +326,240 @@ def build_attn(device, num_waves, head_group, layout):
                 elem
             )
 
-        q_row = qblk * BLOCK_M + wave * 16 + l16
-        q_base = tok_off(q_row, PACKED)
-        q_vecs = []
-        for g in range_constexpr(ND // 2):
-            col = 16 * g + hh * 8
-            x0 = g_load8(q_buf, q_base + col)
-            x1 = g_load8(q_buf, q_base + col + HALF)
-            c = cs_load8(cos_buf, q_row, col)
-            sn = cs_load8(sin_buf, q_row, col)
-            lo, hi = rotate(x0, x1, c, sn)
-            q_vecs.append(lo)
-            q_vecs.append(hi)
+        def attend():
+            q_row = qblk * BLOCK_M + wave * 16 + l16
+            q_base = tok_off(q_row, PACKED)
+            q_vecs = []
+            for g in range_constexpr(ND // 2):
+                col = 16 * g + hh * 8
+                x0 = g_load8(q_buf, q_base + col)
+                x1 = g_load8(q_buf, q_base + col + HALF)
+                c = cs_load8(cos_buf, q_row, col)
+                sn = cs_load8(sin_buf, q_row, col)
+                lo, hi = rotate(x0, x1, c, sn)
+                q_vecs.append(lo)
+                q_vecs.append(hi)
 
-        # K and V^T share a tile, with one 128-bit copy per participating lane.
-        def gload_tile(tile):
-            regs = []
-            if const_expr(WIDE):
-                first = kv_base + tile * 8192
-                if const_expr(FULL_TAIL):
-                    second = first + 4096
-                else:
-                    # The last half may lack backing storage. Its scores are masked.
-                    second = (tile * 64 + 32 < seq_kv).select(first + 4096, first)
-            for part in range_constexpr((512 + THREADS - 1) // THREADS):
-                idx = tid + part * THREADS
+            # K and V^T share a tile, with one 128-bit copy per participating lane.
+            def gload_tile(tile):
+                regs = []
                 if const_expr(WIDE):
-                    regs.append(Vec(g_load8(kv, first + idx * 8)))
-                    regs.append(Vec(g_load8(kv, second + idx * 8)))
-                else:
-                    regs.append(Vec(g_load8(kv, kv_base + tile * 65536 + idx * 8)))
-            return regs
+                    first = kv_base + tile * 8192
+                    if const_expr(FULL_TAIL):
+                        second = first + 4096
+                    else:
+                        # The last half may lack backing storage. Its scores are masked.
+                        second = (tile * 64 + 32 < seq_kv).select(first + 4096, first)
+                for part in range_constexpr((512 + THREADS - 1) // THREADS):
+                    idx = tid + part * THREADS
+                    if const_expr(WIDE):
+                        regs.append(Vec(g_load8(kv, first + idx * 8)))
+                        regs.append(Vec(g_load8(kv, second + idx * 8)))
+                    else:
+                        regs.append(Vec(g_load8(kv, kv_base + tile * 65536 + idx * 8)))
+                return regs
 
-        def store_tile(regs, bb):
-            for part in range_constexpr((512 + THREADS - 1) // THREADS):
-                idx = tid + part * THREADS
-                ko = (idx // 8) * K_ROW + (idx % 8) * 8
-                vo = K_SIZE + ((idx - 256) // 4) * V_ROW + (idx % 4) * 8
-                off = bb + (idx < 256).select(ko, vo)
+            def store_tile(regs, bb):
+                for part in range_constexpr((512 + THREADS - 1) // THREADS):
+                    idx = tid + part * THREADS
+                    ko = (idx // 8) * K_ROW + (idx % 8) * 8
+                    vo = K_SIZE + ((idx - 256) // 4) * V_ROW + (idx % 4) * 8
+                    off = bb + (idx < 256).select(ko, vo)
+                    if const_expr(WIDE):
+                        off2 = bb + (idx < 256).select(ko + 32 * K_ROW, vo + 32)
+                        lds_view(off, 8).store(regs[2 * part])
+                        lds_view(off2, 8).store(regs[2 * part + 1])
+                    else:
+                        lds_view(off, 8).store(regs[part])
+
+            def pack2(a, b):
+                # Pack two nonnegative softmax weights with a half-ULP bias.
+                ra = a.bitcast(fx.Int32) + 0x8000
+                rb = b.bitcast(fx.Int32) + 0x8000
+                return ra.shrui(fx.Int32(16)) | (rb & fx.Int32(-65536))
+
+            zero8 = Vec.filled(8, 0.0, fx.Float32)
+            m0 = fx.Float32(NEG_BIG)
+            init = [m0, fx.Float32(0.0)] + [zero8 for _ in range_constexpr(ND)]
+
+            store_tile(gload_tile(fx.Int32(0)), 0)
+            fx.gpu.barrier()
+
+            def tile_step(j32, state, mask_tail, last_full=False):
+                """One KV tile: S^T, online softmax, O^T update, next tile into LDS.
+                mask_tail (compile-time): mask keys at or past seq_kv; only the last
+                KV tile can hold such keys, so the main loop runs without it."""
+                m_old = fx.Float32(state[0])
+                l_old = fx.Float32(state[1])
+                o_acc = [Vec(state[2 + i]) for i in range_constexpr(ND)]
+                cur = (j32 & 1) * BUF
+
+                if const_expr(not mask_tail and not last_full):
+                    nxt = j32 + 1
+                    if const_expr(not PEEL and not LONG_FIRST):
+                        nxt = (nxt < n_tiles).select(nxt, j32)
+                    next_regs = gload_tile(nxt)
+                    # Keep the prefetch at the top of the body; the machine scheduler would
+                    # otherwise sink it next to its LDS store and lose the overlap.
+                    fx.rocdl.sched_barrier(0)
+
+                # ---- S^T = K Q^T; c outer so consecutive WMMAs hit independent accs ----
+                s_accs = [zero8 for _ in range_constexpr(NK)]
+                for c in range_constexpr(ND):
+                    for kb in range_constexpr(NK):
+                        if const_expr(not SHORT_TAIL or not mask_tail or kb < 2):
+                            a = Vec(
+                                lds_view(
+                                    cur + (kb * 16 + l16) * K_ROW + 16 * c + hh * 8, 8
+                                ).load()
+                            )
+                            s_accs[kb] = _wmma(
+                                a, q_vecs[(c % (ND // 2)) * 2 + c // (ND // 2)], s_accs[kb]
+                            )
+                if const_expr(EARLY_STORE and not mask_tail and not last_full):
+                    store_tile(next_regs, BUF - cur)
+
+                s_vals = []
+                for kb in range_constexpr(NK):
+                    acc = Vec(s_accs[kb])
+                    row = []
+                    for si in range_constexpr(8):
+                        x = fx.Float32(acc[si])
+                        if const_expr(mask_tail):
+                            x = x * SCALE_LOG2
+                            key = j32 * BLOCK_N + kb * 16 + si + 8 * hh
+                            x = (key >= seq_kv).select(fx.Float32(NEG_BIG), x)
+                        row.append(x)
+                    s_vals.append(row)
+
+                # ---- online softmax; m in raw S units, the scale folds into one fma ----
                 if const_expr(WIDE):
-                    off2 = bb + (idx < 256).select(ko + 32 * K_ROW, vo + 32)
-                    lds_view(off, 8).store(regs[2 * part])
-                    lds_view(off2, 8).store(regs[2 * part + 1])
+                    # Reduce over four 16-key fragments without a serial max chain.
+                    red = [
+                        s_vals[kb][si]
+                        for kb in range_constexpr(NK)
+                        for si in range_constexpr(8)
+                    ]
+                    r16 = [
+                        fx.maxnumf(red[2 * i], red[2 * i + 1]) for i in range_constexpr(16)
+                    ]
+                    r8 = [
+                        fx.maxnumf(r16[2 * i], r16[2 * i + 1]) for i in range_constexpr(8)
+                    ]
+                    r4 = [fx.maxnumf(r8[2 * i], r8[2 * i + 1]) for i in range_constexpr(4)]
+                    r2 = [fx.maxnumf(r4[2 * i], r4[2 * i + 1]) for i in range_constexpr(2)]
+                    m_loc = fx.maxnumf(r2[0], r2[1])
                 else:
-                    lds_view(off, 8).store(regs[part])
+                    m_loc = s_vals[0][0]
+                    for kb in range_constexpr(NK):
+                        for si in range_constexpr(8):
+                            if const_expr(kb != 0 or si != 0):
+                                m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
+                m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(16, WAVE_SIZE))
+                if const_expr(not mask_tail):
+                    m_loc = m_loc * SCALE_LOG2
+                m_new = fx.maxnumf(m_old, m_loc)
+                alpha = _exp2(m_old - m_new)
+                neg_mc = fx.Float32(0.0) - m_new
+                if const_expr(WIDE):
+                    sums = [fx.Float32(0.0) for i in range_constexpr(4)]
+                else:
+                    partial_sum = fx.Float32(0.0)
+                o_acc = [
+                    Vec.from_elements(
+                        [fx.Float32(o[si]) * alpha for si in range_constexpr(8)], fx.Float32
+                    )
+                    for o in o_acc
+                ]
 
-        def pack2(a, b):
-            # Pack two nonnegative softmax weights with a half-ULP bias.
-            ra = a.bitcast(fx.Int32) + 0x8000
-            rb = b.bitcast(fx.Int32) + 0x8000
-            return ra.shrui(fx.Int32(16)) | (rb & fx.Int32(-65536))
-
-        zero8 = Vec.filled(8, 0.0, fx.Float32)
-        m0 = fx.Float32(NEG_BIG)
-        init = [m0, fx.Float32(0.0)] + [zero8 for _ in range_constexpr(ND)]
-
-        # No loads past the scratch allocation for empty packed segments.
-
-        store_tile(gload_tile(fx.Int32(0)), 0)
-        fx.gpu.barrier()
-
-        def tile_step(j32, state, mask_tail):
-            """One KV tile: S^T, online softmax, O^T update, next tile into LDS.
-            mask_tail (compile-time): mask keys at or past seq_kv; only the last
-            KV tile can hold such keys, so the main loop runs without it."""
-            m_old = fx.Float32(state[0])
-            l_old = fx.Float32(state[1])
-            o_acc = [Vec(state[2 + i]) for i in range_constexpr(ND)]
-            cur = (j32 & 1) * BUF
-
-            if const_expr(not mask_tail):
-                nxt = j32 + 1
-                if const_expr(not PEEL):
-                    nxt = (nxt < n_tiles).select(nxt, j32)
-                next_regs = gload_tile(nxt)
-                # Keep the prefetch at the top of the body; the machine scheduler would
-                # otherwise sink it next to its LDS store and lose the overlap.
-                fx.rocdl.sched_barrier(0)
-
-            # ---- S^T = K Q^T; c outer so consecutive WMMAs hit independent accs ----
-            s_accs = [zero8 for _ in range_constexpr(NK)]
-            for c in range_constexpr(ND):
                 for kb in range_constexpr(NK):
                     if const_expr(not SHORT_TAIL or not mask_tail or kb < 2):
-                        a = Vec(
-                            lds_view(
-                                cur + (kb * 16 + l16) * K_ROW + 16 * c + hh * 8, 8
-                            ).load()
-                        )
-                        s_accs[kb] = _wmma(
-                            a, q_vecs[(c % (ND // 2)) * 2 + c // (ND // 2)], s_accs[kb]
-                        )
-            if const_expr(EARLY_STORE and not mask_tail):
-                store_tile(next_regs, BUF - cur)
-
-            s_vals = []
-            for kb in range_constexpr(NK):
-                acc = Vec(s_accs[kb])
-                row = []
-                for si in range_constexpr(8):
-                    x = fx.Float32(acc[si])
-                    if const_expr(mask_tail):
-                        x = x * SCALE_LOG2
-                        key = j32 * BLOCK_N + kb * 16 + si + 8 * hh
-                        x = (key >= seq_kv).select(fx.Float32(NEG_BIG), x)
-                    row.append(x)
-                s_vals.append(row)
-
-            # ---- online softmax; m in raw S units, the scale folds into one fma ----
-            if const_expr(WIDE):
-                # Reduce over four 16-key fragments without a serial max chain.
-                red = [
-                    s_vals[kb][si]
-                    for kb in range_constexpr(NK)
-                    for si in range_constexpr(8)
-                ]
-                r16 = [
-                    fx.maxnumf(red[2 * i], red[2 * i + 1]) for i in range_constexpr(16)
-                ]
-                r8 = [
-                    fx.maxnumf(r16[2 * i], r16[2 * i + 1]) for i in range_constexpr(8)
-                ]
-                r4 = [fx.maxnumf(r8[2 * i], r8[2 * i + 1]) for i in range_constexpr(4)]
-                r2 = [fx.maxnumf(r4[2 * i], r4[2 * i + 1]) for i in range_constexpr(2)]
-                m_loc = fx.maxnumf(r2[0], r2[1])
-            else:
-                m_loc = s_vals[0][0]
-                for kb in range_constexpr(NK):
-                    for si in range_constexpr(8):
-                        if const_expr(kb != 0 or si != 0):
-                            m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
-            m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(16, WAVE_SIZE))
-            if const_expr(not mask_tail):
-                m_loc = m_loc * SCALE_LOG2
-            m_new = fx.maxnumf(m_old, m_loc)
-            alpha = _exp2(m_old - m_new)
-            neg_mc = fx.Float32(0.0) - m_new
-            if const_expr(WIDE):
-                sums = [fx.Float32(0.0) for i in range_constexpr(4)]
-            else:
-                partial_sum = fx.Float32(0.0)
-            o_acc = [
-                Vec.from_elements(
-                    [fx.Float32(o[si]) * alpha for si in range_constexpr(8)], fx.Float32
-                )
-                for o in o_acc
-            ]
-
-            for kb in range_constexpr(NK):
-                if const_expr(not SHORT_TAIL or not mask_tail or kb < 2):
-                    own = []
-                    for si in range_constexpr(8):
-                        if const_expr(mask_tail):
-                            p = _exp2(s_vals[kb][si] - m_new)
-                        else:
-                            p = _exp2(
-                                fx.fma(s_vals[kb][si], fx.Float32(SCALE_LOG2), neg_mc)
+                        own = []
+                        for si in range_constexpr(8):
+                            if const_expr(mask_tail):
+                                p = _exp2(s_vals[kb][si] - m_new)
+                            else:
+                                p = _exp2(
+                                    fx.fma(s_vals[kb][si], fx.Float32(SCALE_LOG2), neg_mc)
+                                )
+                            if const_expr(WIDE):
+                                sums[si % 4] = sums[si % 4] + p
+                            else:
+                                partial_sum = partial_sum + p
+                            own.append(p)
+                        ownp = [
+                            pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
+                        ]
+                        p_vec = Vec.from_elements(ownp, fx.Int32).bitcast(elem)
+                        for dc in range_constexpr(ND):
+                            a = Vec(
+                                lds_view(
+                                    cur
+                                    + K_SIZE
+                                    + (dc * 16 + l16) * V_ROW
+                                    + kb * 16
+                                    + hh * 8,
+                                    8,
+                                ).load()
                             )
-                        if const_expr(WIDE):
-                            sums[si % 4] = sums[si % 4] + p
-                        else:
-                            partial_sum = partial_sum + p
-                        own.append(p)
-                    ownp = [
-                        pack2(own[2 * j2], own[2 * j2 + 1]) for j2 in range_constexpr(4)
-                    ]
-                    p_vec = Vec.from_elements(ownp, fx.Int32).bitcast(elem)
-                    for dc in range_constexpr(ND):
-                        a = Vec(
-                            lds_view(
-                                cur
-                                + K_SIZE
-                                + (dc * 16 + l16) * V_ROW
-                                + kb * 16
-                                + hh * 8,
-                                8,
-                            ).load()
-                        )
-                        o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
+                            o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc]))
 
-            # All waves must see the next tile before they consume it.
-            if const_expr(not mask_tail):
-                if const_expr(not EARLY_STORE):
-                    store_tile(next_regs, BUF - cur)
-                fx.gpu.barrier()
-            if const_expr(WIDE):
-                partial_sum = (sums[0] + sums[2]) + (sums[1] + sums[3])
-            peer = partial_sum.shuffle_xor(16, WAVE_SIZE)
-            l_new = fx.fma(l_old, alpha, peer) + partial_sum
-            return [m_new, l_new] + o_acc
+                # All waves must see the next tile before they consume it.
+                if const_expr(not mask_tail and not last_full):
+                    if const_expr(not EARLY_STORE):
+                        store_tile(next_regs, BUF - cur)
+                    fx.gpu.barrier()
+                if const_expr(WIDE):
+                    partial_sum = (sums[0] + sums[2]) + (sums[1] + sums[3])
+                peer = partial_sum.shuffle_xor(16, WAVE_SIZE)
+                l_new = fx.fma(l_old, alpha, peer) + partial_sum
+                return [m_new, l_new] + o_acc
 
-        # Uniform tails always have a final block. Mixed packs may contain
-        # empty sequences or inactive query blocks.
-        if const_expr(PEEL):
-            n_full = n_tiles - 1
+            # Uniform tails always have a final block. Mixed packs may contain
+            # empty sequences or inactive query blocks.
+            if const_expr(PEEL):
+                n_full = n_tiles - 1
+            else:
+                partial = ((seq_kv % BLOCK_N) > 0).select(fx.Int32(1), fx.Int32(0))
+                n_full = n_tiles - (n_tiles > 0).select(partial, fx.Int32(0))
+
+            # A full final tile needs no prefetch. Keep its original unmasked
+            # arithmetic so that a length divisible by BLOCK_N rounds identically.
+            stop = n_tiles - 1 if const_expr(LONG_FIRST) else n_full
+            for j, state in range(0, stop, 1, init=init):
+                results = yield tile_step(fx.Int32(j), state, False)
+
+            if const_expr(LONG_FIRST):
+                for j, state in range(stop, n_full, 1, init=results):
+                    results = yield tile_step(fx.Int32(j), state, False, True)
+            if const_expr(PEEL):
+                results = tile_step(n_full, results, True)
+            else:
+                for j, state in range(n_full, n_tiles, 1, init=results):
+                    results = yield tile_step(fx.Int32(j), state, True)
+
+            # ---- epilogue: O = O^T / l, 128-bit stores ----
+            l_fin = fx.Float32(results[1])
+
+            # l is 0 only when no key was seen (a sequence without keys): O = 0 then.
+            inv = (l_fin > 0.0).select(fx.Float32(1.0) / l_fin, fx.Float32(0.0))
+            # Recomputed rather than kept live across the main loop (VGPR pressure).
+            q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
+            for dc in range_constexpr(ND):
+                o = Vec(results[2 + dc])
+                out = [(fx.Float32(o[si]) * inv).to(elem) for si in range_constexpr(8)]
+                off = q_base + dc * 16 + hh * 8
+                buf_copy_store(
+                    o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
+                )
+
+        if const_expr(LONG_FIRST):
+            # The grid follows the longest sequence. Skip the entire workgroup
+            # for padding, including the initial RoPE and LDS loads.
+            if n_tiles > 0:
+                attend()
         else:
-            partial = ((seq_kv % BLOCK_N) > 0).select(fx.Int32(1), fx.Int32(0))
-            n_full = n_tiles - (n_tiles > 0).select(partial, fx.Int32(0))
-
-        for j, state in range(0, n_full, 1, init=init):
-            results = yield tile_step(fx.Int32(j), state, False)
-
-        if const_expr(PEEL):
-            results = tile_step(n_full, results, True)
-        else:
-            for j, state in range(n_full, n_tiles, 1, init=results):
-                results = yield tile_step(fx.Int32(j), state, True)
-
-        # ---- epilogue: O = O^T / l, 128-bit stores ----
-        l_fin = fx.Float32(results[1])
-
-        # l is 0 only when no key was seen (a sequence without keys): O = 0 then.
-        inv = (l_fin > 0.0).select(fx.Float32(1.0) / l_fin, fx.Float32(0.0))
-        # Recomputed rather than kept live across the main loop (VGPR pressure).
-        q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
-        for dc in range_constexpr(ND):
-            o = Vec(results[2 + dc])
-            out = [(fx.Float32(o[si]) * inv).to(elem) for si in range_constexpr(8)]
-            off = q_base + dc * 16 + hh * 8
-            buf_copy_store(
-                o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
-            )
+            attend()
 
     @flyc.jit
     def launch_attn_shared_kv(
