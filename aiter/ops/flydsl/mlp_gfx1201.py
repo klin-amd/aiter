@@ -72,7 +72,7 @@ def gelu_table(device: torch.device) -> torch.Tensor:
 def mlp_projection(x, packed, bias=None, table=None, *, out=None, block_n=None):
     """Return SiLU(gate) * up or GELU(FC1 + bias), or None for unsupported calls.
 
-    With pack_mlp_weight, gate/up accepts 551 to 4096 rows.
+    With pack_mlp_weight, gate/up accepts 551 to 5632 rows.
     For other sizes pass the complete result of pack_projection_weight. Only
     GELU uses bias and table. The optional block_n selects 256/512 for gate/up
     or 128/256 for GELU. Warm each shape and tile before graph capture.
@@ -85,7 +85,7 @@ def mlp_projection(x, packed, bias=None, table=None, *, out=None, block_n=None):
         if rows <= 0 or k != features or k <= 0 or n <= 0 or (gate and n % 2):
             return None
         expected = _packed_shape(n, k, gate)
-    elif features == 2048 and 551 <= rows <= 4096:
+    elif features == 2048 and 551 <= rows <= 5632:
         n, expected, gate = 12288, _TEXT, True
     elif features == 1024 and 256 <= rows <= 29760:
         n, expected, gate = 4096, _VISION, False
