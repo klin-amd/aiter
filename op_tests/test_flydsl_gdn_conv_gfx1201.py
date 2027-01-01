@@ -39,7 +39,7 @@ def _inputs(batch, history=True, rows=2048):
     def meta(values):
         return torch.tensor(values, device="cuda", dtype=torch.int32)
 
-    lengths = [1, 1, 2, 3, 7, 8, 9, 64, 65][: batch - 1]
+    lengths = [1, 1, 2, 3, 7, 8, 9, 64, 65, 17, 31, 5][: batch - 1]
     lengths.append(rows - sum(lengths))
     chunks = [
         (i, j) for i, length in enumerate(lengths) for j in range((length + 7) // 8)
@@ -120,16 +120,28 @@ def _check(op, args, storage):
 
 
 @pytest.mark.parametrize(
-    "batch,history", [(3, True), (6, False), (10, True), (10, False)]
+    "batch,history",
+    [(3, True), (6, False), (10, True), (10, False), (11, True), (12, False)],
 )
-@pytest.mark.parametrize("rows", [2048, 4096])
+@pytest.mark.parametrize("rows", [1024, 2048, 2673, 4096, 4097, 5632])
 def test_mixed(batch, history, rows):
     from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
 
-    _check(gdn_conv_prep, *_inputs(batch, history, rows))
+    err, _ = _check(gdn_conv_prep, *_inputs(batch, history, rows))
+    assert err == 0
 
 
-@pytest.mark.parametrize("rows", [2048, 4096])
+@pytest.mark.parametrize("batch,rows", [(3, 1023), (12, 5633), (13, 4096)])
+def test_reject_size(batch, rows):
+    from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
+
+    args, storage = _inputs(batch, rows=rows)
+    before = storage.clone()
+    assert gdn_conv_prep(*args) is None
+    assert torch.equal(storage, before)
+
+
+@pytest.mark.parametrize("rows", [1024, 2048, 2673, 4096, 4097, 5632])
 def test_reject_before_update(rows):
     from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
 

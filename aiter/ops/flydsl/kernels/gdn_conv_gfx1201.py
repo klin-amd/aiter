@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -18,7 +18,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 
 @lru_cache(maxsize=16)
-def build(device, rows=2048):
+def build(device, fixed_rows):
     elem = fx.BFloat16
     threads = 32
 
@@ -44,6 +44,7 @@ def build(device, rows=2048):
         B: fx.Pointer,
         n: fx.Int32,
         d: fx.Int32,
+        rows: fx.Int32,
     ):
         tid = fx.thread_idx.x
         lane = tid
@@ -54,7 +55,8 @@ def build(device, rows=2048):
         if block >= count:
             i = (block - count) * threads + tid
             head = i % 16
-            if i < (rows - d) * 16:
+            total = fixed_rows if const_expr(fixed_rows != 0) else rows
+            if i < (total - d) * 16:
 
                 def rd(ptr, j, ty):
                     return fx.Float32(
@@ -200,12 +202,14 @@ def build(device, rows=2048):
         B: fx.Pointer,
         n: fx.Int32,
         d: fx.Int32,
+        rows: fx.Int32,
         stream: fx.Stream,
     ):
+        total = fixed_rows if const_expr(fixed_rows != 0) else rows
         conv_gdn(
-            X, W, S, CU, ID, H, BI, TI, AA, BB, L, F, D, Q, K, V, G, B, n, d
+            X, W, S, CU, ID, H, BI, TI, AA, BB, L, F, D, Q, K, V, G, B, n, d, rows
         ).launch(
-            grid=(n * 48 + rows * 16 // threads, 1, 1),
+            grid=(n * 48 + (total * 16 + threads - 1) // threads, 1, 1),
             block=(threads, 1, 1),
             stream=stream,
         )

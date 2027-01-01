@@ -123,8 +123,8 @@ def gdn_conv_prep(
 ):
     """Apply bias-free width-4 causal Conv1D, SiLU and packed GDN preparation.
 
-    Expect 2048 or 4096 BF16 QKV rows with 16 heads of width 128 per
-    projection. The first num_decodes sequences have one token each.
+    Expect 1024 to 5632 BF16 QKV rows with 16 heads of width 128 per
+    projection across 3 to 12 sequences. The first num_decodes sequences have one token each.
     For the remaining rows return normalized Q/K, V and FP32 gate and beta.
     Decode rows are returned first, in packed QKV layout.
 
@@ -153,13 +153,13 @@ def gdn_conv_prep(
     )
     if not all(torch.is_tensor(t) for t in args) or not x.is_cuda:
         return None
-    if x.ndim != 2 or x.shape[0] not in (2048, 4096):
+    if x.ndim != 2 or not 1024 <= x.shape[0] <= 5632:
         return None
     rows = x.shape[0]
     batch = state_indices.numel()
     chunks = chunk_seq.numel()
     if not (
-        3 <= batch <= 10
+        3 <= batch <= 12
         and type(num_decodes) is int
         and 0 < num_decodes < batch
         and all(t.device == x.device and t.layout == torch.strided for t in args)
@@ -184,7 +184,7 @@ def gdn_conv_prep(
         and has_history.dtype == torch.bool
         and has_history.is_contiguous()
         and cu_seqlens.shape == (batch + 1,)
-        and rows // 8 <= chunks <= rows // 8 + batch - 1
+        and (rows + 7) // 8 <= chunks <= (rows + 7) // 8 + batch - 1
         and chunk_seq.shape == chunk_idx.shape == (chunks,)
         and all(
             t.dtype == torch.int32 and t.is_contiguous()
@@ -205,11 +205,15 @@ def gdn_conv_prep(
             a_log.new_empty((n, 16)),
             a_log.new_empty((n, 16)),
         )
+        # Keep fixed grids for the original cases. Share one compiled
+        # launcher across all other mixed steps, including partial tails.
+        fixed = rows if rows in (2048, 4096) and batch <= 10 else 0
         _run_compiled(
-            _build_conv(x.device, rows),
+            _build_conv(x.device, fixed),
             *(ptr_arg(t) for t in (*args, *outputs)),
             chunks,
             num_decodes,
+            rows,
             torch.cuda.current_stream(x.device),
         )
     return outputs
