@@ -7,22 +7,24 @@ from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.typing import Vector as Vec
+
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_base_i64,
     buf_copy_load,
     buf_copy_store,
     ptr_buf_tensor,
 )
-from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import Vector as Vec
 
 
 @lru_cache(maxsize=16)
-def build(device, pad=4):
+def build(device, long_step=False):
     threads = 128
     elem = fx.BFloat16
     fp = fx.Float32
-    pitch = 64 + pad
+    pitch = 64 if long_step else 68
+    attrs = {"rocdl.waves_per_eu": 4} if long_step else {}
     # Temporaries live in the unused top-right quadrant. After loading
     # the inverse into registers, all 4 waves reuse this LDS for WY.
     scratch = 32
@@ -241,7 +243,7 @@ def build(device, pad=4):
         chunks: fx.Int32,
         stream: fx.Stream,
     ):
-        solve_wy(A, K, V, G, B, C, Indices, W, U).launch(
+        solve_wy(A, K, V, G, B, C, Indices, W, U, value_attrs=attrs).launch(
             grid=(chunks * 16, 1, 1), block=(threads, 1, 1), stream=stream
         )
 
