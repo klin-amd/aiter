@@ -8,6 +8,7 @@ prefill + decode batches, speculative decode and pure decode batches (the
 decode rows take the segmented path and the FlyDSL merge)."""
 
 import argparse
+import inspect
 
 import pandas as pd
 import pytest
@@ -379,6 +380,14 @@ def test_flydsl_paged_attention_gfx11_gate():
         ([1] * 8 + [2040], 12, 12),
         ([1] * 9 + [2039], 12, 12),
         ([1] * 10 + [2038], 0, 0),
+        # Large prefill steps with a single head partition.
+        ([1, 2048], 5, 5),
+        ([511] * 5, 0, 0),
+        ([512] * 5, 5, 5),
+        ([1] * 5 + [2683], 8, 8),
+        ([1] * 9 + [4087], 12, 12),
+        ([1, 4096], 0, 0),
+        ([1] * 10 + [4086], 0, 0),
         # Partial prefill steps. Zero denotes the rectangular grid.
         ([1, 2046], 0, 5),
         ([512, 512], 0, 5),
@@ -395,7 +404,14 @@ def test_gfx1201_prefill_query_grid(queries, slots, slots_28_wgp, monkeypatch):
     original = pa._prefill_kernel
 
     def record(*args, **kwargs):
-        routes.append((kwargs["packed_grid"], kwargs["packed_slots"]))
+        call = inspect.signature(original).bind(*args, **kwargs)
+        routes.append(
+            (
+                kwargs["packed_grid"],
+                kwargs["packed_slots"],
+                call.arguments["lds_prefetch"],
+            )
+        )
         return original(*args, **kwargs)
 
     monkeypatch.setattr(pa, "_prefill_kernel", record)
@@ -403,7 +419,8 @@ def test_gfx1201_prefill_query_grid(queries, slots, slots_28_wgp, monkeypatch):
     _check(seq_lens, 8, 2, 256, 576, torch.bfloat16, "interleaved", (1.0, 1.0))
     if torch.cuda.get_device_properties(0).multi_processor_count == 28:
         slots = slots_28_wgp
-    assert routes == [(slots > 0, slots)]
+    distance = 10 if slots and sum(queries) > 2048 else 4
+    assert routes == [(slots > 0, slots, distance)]
 
 
 @pytest.mark.skipif(_arch() != "gfx1201", reason="requires gfx1201")

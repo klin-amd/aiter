@@ -19,9 +19,9 @@ def build_fc2(device, vision, waves, *, text_rows=4):
     # Each wave owns r x 2 WMMA fragments. Use extra waves for the wider
     # text projection to reuse X across twice as many output features.
     N, K = (1024, 4096) if vision else (2048, 6144)
-    assert waves in ((4,) if vision else (4, 8))
+    assert waves in (4, 8)
     assert text_rows == 4 or (not vision and waves == 4 and text_rows == 5)
-    r = 5 if vision else text_rows
+    r = (6 if waves == 8 else 5) if vision else text_rows
     c, wn, sk, group, pad = 2, waves, 4, 4, 8
     bm, bn, bk = r * 16, c * wn * 16, 16 * sk
     nt = wn * 32
