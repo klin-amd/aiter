@@ -94,8 +94,10 @@ def gdn_solve_wy(a, k, v, prefix, beta, cu_seqlens, chunk_indices):
     with torch.cuda.device(k.device):
         w = torch.empty_like(k)
         u = torch.empty_like(v)
+        # The unpadded layout and four-wave hint were measured together.
+        long_step = 4096 < n <= 5632
         _run_compiled(
-            _build_wy(k.device),
+            _build_wy(k.device, long_step),
             *(
                 ptr_arg(x)
                 for x in (a, k, v, prefix, beta, cu_seqlens, chunk_indices, w, u)
